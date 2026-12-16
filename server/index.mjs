@@ -1,0 +1,775 @@
+import http from 'node:http';
+import express from 'express';
+import compression from 'compression';
+import { WebSocketServer } from 'ws';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const distDir = path.join(rootDir, 'dist');
+const dataDir = process.env.DATA_DIR || path.join(rootDir, 'data');
+const boardsDir = path.join(dataDir, 'boards');
+const assetsDir = path.join(dataDir, 'assets');
+const assetsMetaDir = path.join(dataDir, 'assets-meta');
+const libraryFilePath = path.join(dataDir, 'excalidraw-library.json');
+const port = Number(process.env.PORT || 8080);
+
+await fsp.mkdir(boardsDir, { recursive: true });
+await fsp.mkdir(assetsDir, { recursive: true });
+await fsp.mkdir(assetsMetaDir, { recursive: true });
+
+const boardsIndex = new Map();
+let activeStageBoardId = null;
+const lastViewportByBoard = new Map();
+let cachedCatalog = { fetchedAt: 0, items: null };
+
+function toMeta(parsed) {
+  return {
+    id: parsed.id,
+    title: parsed.title || 'Untitled Board',
+    type: parsed.type === 'excalidraw' ? 'excalidraw' : 'tldraw',
+    createdAt: parsed.createdAt || parsed.updatedAt || Date.now(),
+    updatedAt: parsed.updatedAt || Date.now(),
+    pageCount: parsed.pageCount ?? 1,
+    itemCount: parsed.itemCount ?? 0,
+    gridEnabled: Boolean(parsed.gridEnabled),
+  };
+}
+
+async function writeJsonAtomic(targetPath, obj) {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await fsp.writeFile(tmpPath, JSON.stringify(obj), 'utf8');
+  await fsp.rename(tmpPath, targetPath);
+}
+
+function sanitizeId(raw) {
+  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
+// Normalize both v1 (`library: Element[][]`) and v2 (`libraryItems: LibraryItem[]`) .excalidrawlib formats
+function normalizeLibraryItems(rawJson) {
+  if (!rawJson || typeof rawJson !== 'object') return [];
+  const out = [];
+  const now = Date.now();
+
+  if (Array.isArray(rawJson.libraryItems)) {
+    for (const item of rawJson.libraryItems) {
+      if (Array.isArray(item)) {
+        const elems = item.filter((el) => el && typeof el === 'object' && !el.isDeleted);
+        if (elems.length > 0) {
+          const id = 'lib_' + crypto.createHash('sha1').update(JSON.stringify(elems.map((e) => e.id))).digest('hex').slice(0, 16);
+          out.push({ id, status: 'published', created: now, elements: elems });
+        }
+      } else if (item && Array.isArray(item.elements) && item.elements.length > 0) {
+        const id =
+          item.id ||
+          'lib_' + crypto.createHash('sha1').update(JSON.stringify(item.elements.map((e) => e.id))).digest('hex').slice(0, 16);
+        out.push({
+          id,
+          status: item.status === 'unpublished' ? 'unpublished' : 'published',
+          created: item.created || now,
+          name: item.name,
+          elements: item.elements,
+        });
+      }
+    }
+  } else if (Array.isArray(rawJson.library)) {
+    for (const group of rawJson.library) {
+      if (Array.isArray(group)) {
+        const elems = group.filter((el) => el && typeof el === 'object' && !el.isDeleted);
+        if (elems.length > 0) {
+          const id = 'lib_' + crypto.createHash('sha1').update(JSON.stringify(elems.map((e) => e.id))).digest('hex').slice(0, 16);
+          out.push({ id, status: 'published', created: now, elements: elems });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+async function readSavedLibrary() {
+  try {
+    if (!fs.existsSync(libraryFilePath)) return [];
+    const raw = await fsp.readFile(libraryFilePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed.libraryItems) ? parsed.libraryItems : [];
+  } catch {
+    return [];
+  }
+}
+
+async function mergeAndSaveLibrary(newItems) {
+  const existing = await readSavedLibrary();
+  const byId = new Map();
+  for (const item of existing) {
+    if (item && item.id) byId.set(item.id, item);
+  }
+  let addedCount = 0;
+  for (const item of newItems) {
+    if (item && item.id) {
+      if (!byId.has(item.id)) addedCount++;
+      byId.set(item.id, item);
+    }
+  }
+  const merged = Array.from(byId.values());
+  await writeJsonAtomic(libraryFilePath, {
+    type: 'excalidrawlib',
+    version: 2,
+    libraryItems: merged,
+  });
+  return { libraryItems: merged, addedCount };
+}
+
+async function loadInitialIndex() {
+  const entries = await fsp.readdir(boardsDir);
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const raw = await fsp.readFile(path.join(boardsDir, name), 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.id) {
+        boardsIndex.set(parsed.id, toMeta(parsed));
+      }
+    } catch (err) {
+      console.error(`[server] Skipping unreadable board ${name}:`, err.message);
+    }
+  }
+
+  const markerPath = path.join(dataDir, '.initialized');
+  if (!fs.existsSync(markerPath) && boardsIndex.size === 0) {
+    const now = Date.now();
+    const id = 'welcome-demo';
+    const starterBoard = {
+      id,
+      title: 'Welcome Sketchpad',
+      type: 'tldraw',
+      createdAt: now,
+      updatedAt: now,
+      pageCount: 1,
+      itemCount: 0,
+      gridEnabled: true,
+      data: null,
+    };
+    await writeJsonAtomic(path.join(boardsDir, `${id}.json`), starterBoard);
+    boardsIndex.set(id, toMeta(starterBoard));
+    await fsp.writeFile(markerPath, new Date().toISOString(), 'utf8');
+  } else if (!fs.existsSync(markerPath)) {
+    await fsp.writeFile(markerPath, new Date().toISOString(), 'utf8');
+  }
+
+  const sorted = Array.from(boardsIndex.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  if (sorted.length > 0) {
+    activeStageBoardId = sorted[0].id;
+  }
+}
+
+await loadInitialIndex();
+
+const app = express();
+app.disable('x-powered-by');
+app.use(compression());
+app.use(express.json({ limit: '50mb' }));
+app.use((req, _res, next) => { console.log('[req]', new Date().toISOString(), req.method, req.url, 'host=' + (req.headers.host || ''), 'xff=' + (req.headers['x-forwarded-for'] || ''), 'ua=' + String(req.headers['user-agent'] || '').slice(0, 48)); next(); });
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    boards: boardsIndex.size,
+    activeStageBoardId,
+    tvClients: countTvClients(),
+    time: Date.now(),
+  });
+});
+
+// ================= Excalidraw Shared Library Endpoints =================
+
+app.get('/api/library', async (_req, res) => {
+  const libraryItems = await readSavedLibrary();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ libraryItems });
+});
+
+app.put('/api/library', async (req, res) => {
+  try {
+    const normalized = normalizeLibraryItems({ libraryItems: req.body?.libraryItems || [] });
+    await writeJsonAtomic(libraryFilePath, {
+      type: 'excalidrawlib',
+      version: 2,
+      libraryItems: normalized,
+    });
+    broadcastAll({ type: 'library-updated', count: normalized.length });
+    res.json({ ok: true, libraryItems: normalized });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/library/import', async (req, res) => {
+  try {
+    let rawLib = req.body?.libraryData;
+
+    if (!rawLib && typeof req.body?.url === 'string') {
+      let targetUrl = req.body.url.trim();
+      // Support pasting full #addLibrary=... URLs too
+      if (targetUrl.includes('addLibrary=')) {
+        const hashIdx = targetUrl.indexOf('#');
+        const queryPart = hashIdx >= 0 ? targetUrl.slice(hashIdx + 1) : targetUrl;
+        const extracted = new URLSearchParams(queryPart).get('addLibrary');
+        if (extracted) targetUrl = extracted;
+      }
+      if (!/^https?:\/\//i.test(targetUrl)) {
+        return res.status(400).json({ error: 'Invalid library URL (must start with https://)' });
+      }
+      const upstream = await fetch(targetUrl, {
+        headers: { Accept: 'application/json, */*' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!upstream.ok) {
+        return res.status(502).json({ error: `Failed to download library (HTTP ${upstream.status})` });
+      }
+      rawLib = await upstream.json();
+    }
+
+    const items = normalizeLibraryItems(rawLib);
+    if (items.length === 0) {
+      return res.status(400).json({ error: 'No valid Excalidraw library items found in file' });
+    }
+
+    const { libraryItems, addedCount } = await mergeAndSaveLibrary(items);
+    broadcastAll({ type: 'library-updated', count: libraryItems.length });
+    res.json({
+      ok: true,
+      importedCount: items.length,
+      addedCount,
+      libraryItems,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to import library' });
+  }
+});
+
+app.get('/api/library/catalog', async (_req, res) => {
+  try {
+    const now = Date.now();
+    if (cachedCatalog.items && now - cachedCatalog.fetchedAt < 3600_000) {
+      return res.json({ items: cachedCatalog.items });
+    }
+    const upstream = await fetch('https://libraries.excalidraw.com/libraries.json', {
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!upstream.ok) {
+      throw new Error(`Catalog HTTP ${upstream.status}`);
+    }
+    const rawList = await upstream.json();
+    const mapped = Array.isArray(rawList)
+      ? rawList.slice(0, 300).map((entry) => ({
+          id: entry.id || entry.source,
+          name: entry.name || 'Untitled Library',
+          description: entry.description || '',
+          author: entry.authors?.[0]?.name || '',
+          url: `https://libraries.excalidraw.com/libraries/${entry.source}`,
+          preview: entry.preview
+            ? `https://libraries.excalidraw.com/libraries/${entry.preview}`
+            : null,
+          itemNames: entry.itemNames || [],
+          downloads: entry.total || 0,
+        }))
+      : [];
+    // Sort most popular libraries first so Stick Figures, Icons, Architecture appear at top
+    mapped.sort((a, b) => (b.downloads || 0) - (a.downloads || 0));
+    cachedCatalog = { fetchedAt: now, items: mapped };
+    res.json({ items: mapped });
+  } catch (err) {
+    res.status(502).json({ error: err.message || 'Unable to load online catalog' });
+  }
+});
+
+// ================= Boards CRUD =================
+
+app.get('/api/boards', (_req, res) => {
+  const boards = Array.from(boardsIndex.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  res.json({ boards, activeStageBoardId, tvClients: countTvClients() });
+});
+
+app.post('/api/boards', async (req, res) => {
+  try {
+    const type = req.body?.type === 'excalidraw' ? 'excalidraw' : 'tldraw';
+    const now = Date.now();
+    const dateLabel = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'Asia/Shanghai',
+    }).format(new Date(now));
+
+    const defaultTitle =
+      type === 'tldraw' ? `Board ${dateLabel}` : `Diagram ${dateLabel}`;
+    const title = String(req.body?.title || defaultTitle).trim().slice(0, 80) || defaultTitle;
+    const id = `b_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+    const board = {
+      id,
+      title,
+      type,
+      createdAt: now,
+      updatedAt: now,
+      pageCount: 1,
+      itemCount: 0,
+      gridEnabled: type === 'tldraw',
+      data: null,
+    };
+
+    await writeJsonAtomic(path.join(boardsDir, `${id}.json`), board);
+    const meta = toMeta(board);
+    boardsIndex.set(id, meta);
+    setActiveStage(id);
+    res.status(201).json({ board: meta });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/boards/:id', async (req, res) => {
+  const id = sanitizeId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  const filePath = path.join(boardsDir, `${id}.json`);
+  try {
+    const raw = await fsp.readFile(filePath, 'utf8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/json').send(raw);
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function saveBoardUpdate(id, payload) {
+  const filePath = path.join(boardsDir, `${id}.json`);
+  const raw = await fsp.readFile(filePath, 'utf8');
+  const existing = JSON.parse(raw);
+
+  const updated = { ...existing };
+  let touchedContent = false;
+
+  if (typeof payload.title === 'string') {
+    const trimmed = payload.title.trim().slice(0, 80);
+    if (trimmed && trimmed !== existing.title) {
+      updated.title = trimmed;
+      touchedContent = true;
+    }
+  }
+  if (typeof payload.pageCount === 'number') {
+    updated.pageCount = payload.pageCount;
+  }
+  if (typeof payload.itemCount === 'number') {
+    updated.itemCount = payload.itemCount;
+  }
+  if (typeof payload.gridEnabled === 'boolean') {
+    updated.gridEnabled = payload.gridEnabled;
+    touchedContent = true;
+    broadcastToBoard(id, { type: 'board-meta', boardId: id, gridEnabled: payload.gridEnabled, title: updated.title });
+  }
+  if (payload.data !== undefined) {
+    updated.data = payload.data;
+    touchedContent = true;
+  }
+  if (touchedContent && !payload.preserveTimestamp) {
+    updated.updatedAt = Date.now();
+  }
+
+  await writeJsonAtomic(filePath, updated);
+  const meta = toMeta(updated);
+  boardsIndex.set(id, meta);
+  return meta;
+}
+
+app.put('/api/boards/:id', async (req, res) => {
+  const id = sanitizeId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  try {
+    const meta = await saveBoardUpdate(id, req.body || {});
+    res.json({ ok: true, board: meta });
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post(
+  '/api/boards/:id/beacon',
+  express.text({ type: '*/*', limit: '50mb' }),
+  async (req, res) => {
+    const id = sanitizeId(req.params.id);
+    if (!id) return res.status(400).end();
+    try {
+      const payload = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+      await saveBoardUpdate(id, payload || {});
+      res.status(204).end();
+    } catch {
+      res.status(500).end();
+    }
+  }
+);
+
+app.post('/api/boards/:id/duplicate', async (req, res) => {
+  const id = sanitizeId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  try {
+    const raw = await fsp.readFile(path.join(boardsDir, `${id}.json`), 'utf8');
+    const source = JSON.parse(raw);
+    const now = Date.now();
+    const newId = `b_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const copy = {
+      ...source,
+      id: newId,
+      title: `${source.title} (Copy)`.slice(0, 80),
+      createdAt: now,
+      updatedAt: now,
+    };
+    await writeJsonAtomic(path.join(boardsDir, `${newId}.json`), copy);
+    const meta = toMeta(copy);
+    boardsIndex.set(newId, meta);
+    res.status(201).json({ board: meta });
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/boards/:id', async (req, res) => {
+  const id = sanitizeId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  boardsIndex.delete(id);
+  lastViewportByBoard.delete(id);
+  try {
+    await fsp.unlink(path.join(boardsDir, `${id}.json`));
+  } catch (err) {
+    if (err.code !== 'ENOENT') return res.status(500).json({ error: err.message });
+  }
+  if (activeStageBoardId === id) {
+    const next = Array.from(boardsIndex.values()).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    setActiveStage(next ? next.id : null);
+  }
+  res.json({ ok: true });
+});
+
+app.post(
+  '/api/assets',
+  express.raw({ type: '*/*', limit: '50mb' }),
+  async (req, res) => {
+    try {
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      if (!buf.length) return res.status(400).json({ error: 'Empty asset' });
+      const contentType =
+        String(req.headers['x-asset-type'] || req.headers['content-type'] || 'application/octet-stream')
+          .split(';')[0]
+          .trim();
+      const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
+      const assetPath = path.join(assetsDir, hash);
+      const metaPath = path.join(assetsMetaDir, `${hash}.json`);
+      if (!fs.existsSync(assetPath)) {
+        await fsp.writeFile(assetPath, buf);
+        await writeJsonAtomic(metaPath, { contentType, size: buf.length, createdAt: Date.now() });
+      }
+      res.status(201).json({ id: hash, url: `/api/assets/${hash}`, contentType });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
+
+
+// Render uploaded PDF into crisp PNG page assets on Mac mini (poppler pdftoppm)
+app.post(
+  '/api/pdf/render',
+  express.raw({ type: '*/*', limit: '100mb' }),
+  async (req, res) => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wb-pdf-'));
+    try {
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      if (!buf.length) return res.status(400).json({ error: 'Empty PDF file' });
+
+      const pdfPath = path.join(tmpDir, 'input.pdf');
+      await fsp.writeFile(pdfPath, buf);
+
+      let totalPages = 1;
+      try {
+        const { stdout } = await execFileAsync('pdfinfo', [pdfPath], { timeout: 15000 });
+        const m = /^Pages:\s+(\d+)/m.exec(stdout);
+        if (m) totalPages = Math.max(1, parseInt(m[1], 10));
+      } catch {
+        // Fallback if pdfinfo fails; pdftoppm will still validate PDF
+      }
+
+      const maxPages = 25;
+      const fromPage = Math.max(1, parseInt(String(req.query.from || '1'), 10) || 1);
+      const requestedTo = parseInt(String(req.query.to || ''), 10);
+      const toPage = Number.isFinite(requestedTo) && requestedTo >= fromPage
+        ? Math.min(totalPages, fromPage + maxPages - 1, requestedTo)
+        : Math.min(totalPages, fromPage + maxPages - 1);
+      const dpi = Math.min(220, Math.max(96, parseInt(String(req.query.dpi || '150'), 10) || 150));
+
+      const outPrefix = path.join(tmpDir, 'page');
+      await execFileAsync(
+        'pdftoppm',
+        ['-png', '-r', String(dpi), '-f', String(fromPage), '-l', String(toPage), pdfPath, outPrefix],
+        { timeout: 90000 }
+      );
+
+      const files = (await fsp.readdir(tmpDir))
+        .filter((f) => f.startsWith('page-') && f.endsWith('.png'))
+        .sort((a, b) => {
+          const na = parseInt(a.replace(/^page-/, '').replace(/\.png$/, ''), 10) || 0;
+          const nb = parseInt(b.replace(/^page-/, '').replace(/\.png$/, ''), 10) || 0;
+          return na - nb;
+        });
+
+      if (files.length === 0) {
+        return res.status(400).json({ error: 'Could not render any pages from this PDF' });
+      }
+
+      const pages = [];
+      for (let i = 0; i < files.length; i++) {
+        const pngBuf = await fsp.readFile(path.join(tmpDir, files[i]));
+        const width = pngBuf.length >= 24 ? pngBuf.readUInt32BE(16) : 1200;
+        const height = pngBuf.length >= 24 ? pngBuf.readUInt32BE(20) : 1600;
+        const hash = crypto.createHash('sha256').update(pngBuf).digest('hex').slice(0, 24);
+        const assetPath = path.join(assetsDir, hash);
+        const metaPath = path.join(assetsMetaDir, `${hash}.json`);
+        if (!fs.existsSync(assetPath)) {
+          await fsp.writeFile(assetPath, pngBuf);
+          await writeJsonAtomic(metaPath, {
+            contentType: 'image/png',
+            size: pngBuf.length,
+            createdAt: Date.now(),
+          });
+        }
+        pages.push({
+          pageNumber: fromPage + i,
+          id: hash,
+          url: `/api/assets/${hash}`,
+          width,
+          height,
+          mimeType: 'image/png',
+        });
+      }
+
+      res.json({
+        ok: true,
+        totalPages,
+        renderedPages: pages.length,
+        truncated: totalPages > toPage,
+        pages,
+      });
+    } catch (err) {
+      console.error('[pdf] render failed:', err.message);
+      res.status(500).json({ error: 'Failed to parse PDF file (ensure it is a valid unlocked PDF)' });
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+);
+
+app.get('/api/assets/:id', async (req, res) => {
+  const id = sanitizeId(req.params.id);
+  if (!id) return res.status(400).end();
+  const assetPath = path.join(assetsDir, id);
+  const metaPath = path.join(assetsMetaDir, `${id}.json`);
+  try {
+    let contentType = 'application/octet-stream';
+    if (fs.existsSync(metaPath)) {
+      const meta = JSON.parse(await fsp.readFile(metaPath, 'utf8'));
+      if (meta.contentType) contentType = meta.contentType;
+    }
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    fs.createReadStream(assetPath).pipe(res);
+  } catch {
+    res.status(404).end();
+  }
+});
+
+if (fs.existsSync(distDir)) {
+  app.use(
+    express.static(distDir, {
+      maxAge: '7d',
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('index.html') || filePath.endsWith('manifest.webmanifest')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    })
+  );
+  app.get('*', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+// ================= Real-Time WebSocket Hub =================
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 50 * 1024 * 1024 });
+
+function countTvClients() {
+  let n = 0;
+  for (const client of wss.clients) {
+    if (client.readyState === 1 && client.role === 'tv') n++;
+  }
+  return n;
+}
+
+function broadcastAll(payloadObj) {
+  const raw = JSON.stringify(payloadObj);
+  for (const client of wss.clients) {
+    if (client.readyState === 1) client.send(raw);
+  }
+}
+
+function broadcastTvCount() {
+  broadcastAll({ type: 'tv-status', tvClients: countTvClients(), activeStageBoardId });
+}
+
+function setActiveStage(boardId) {
+  if (!boardId || !boardsIndex.has(boardId)) {
+    activeStageBoardId = boardId || null;
+  } else {
+    activeStageBoardId = boardId;
+  }
+  const meta = activeStageBoardId ? boardsIndex.get(activeStageBoardId) || null : null;
+  broadcastAll({
+    type: 'stage-change',
+    boardId: activeStageBoardId,
+    board: meta,
+  });
+}
+
+function broadcastToBoard(boardId, payloadObj, senderWs = null) {
+  const raw = JSON.stringify(payloadObj);
+  for (const client of wss.clients) {
+    if (client !== senderWs && client.readyState === 1 && client.boardId === boardId) {
+      client.send(raw);
+    }
+  }
+}
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url || '/ws', 'http://localhost');
+  ws.role = url.searchParams.get('role') === 'tv' ? 'tv' : 'presenter';
+  ws.boardId = sanitizeId(url.searchParams.get('boardId') || '') || null;
+  ws.isAlive = true;
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  const stageMeta = activeStageBoardId ? boardsIndex.get(activeStageBoardId) || null : null;
+  ws.send(
+    JSON.stringify({
+      type: 'welcome',
+      activeStageBoardId,
+      board: stageMeta,
+      tvClients: countTvClients(),
+    })
+  );
+
+  if (ws.boardId && lastViewportByBoard.has(ws.boardId)) {
+    ws.send(JSON.stringify(lastViewportByBoard.get(ws.boardId)));
+  }
+
+  if (ws.role === 'tv') {
+    broadcastTvCount();
+  } else if (ws.boardId && boardsIndex.has(ws.boardId)) {
+    setActiveStage(ws.boardId);
+  }
+
+  ws.on('message', (data) => {
+    let msg;
+    try {
+      msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'join-board') {
+      const bid = sanitizeId(msg.boardId);
+      ws.boardId = bid || null;
+      if (msg.role === 'tv' || msg.role === 'presenter') {
+        const prevRole = ws.role;
+        ws.role = msg.role;
+        if (prevRole !== ws.role) broadcastTvCount();
+      }
+      if (ws.role === 'presenter' && bid && boardsIndex.has(bid)) {
+        setActiveStage(bid);
+      }
+      if (bid && lastViewportByBoard.has(bid) && ws.role === 'tv') {
+        ws.send(JSON.stringify(lastViewportByBoard.get(bid)));
+      }
+      return;
+    }
+
+    if (msg.type === 'present-board') {
+      const bid = sanitizeId(msg.boardId);
+      if (bid && boardsIndex.has(bid)) {
+        setActiveStage(bid);
+      }
+      return;
+    }
+
+    const targetBoard = sanitizeId(msg.boardId || ws.boardId);
+    if (!targetBoard) return;
+
+    if (msg.type === 'viewport') {
+      lastViewportByBoard.set(targetBoard, msg);
+      if (ws.role === 'presenter' && activeStageBoardId !== targetBoard && boardsIndex.has(targetBoard)) {
+        setActiveStage(targetBoard);
+      }
+      broadcastToBoard(targetBoard, msg, ws);
+      return;
+    }
+
+    if (
+      msg.type === 'tldraw-diff' ||
+      msg.type === 'excalidraw-sync' ||
+      msg.type === 'laser'
+    ) {
+      if (ws.role === 'presenter' && activeStageBoardId !== targetBoard && boardsIndex.has(targetBoard)) {
+        setActiveStage(targetBoard);
+      }
+      broadcastToBoard(targetBoard, msg, ws);
+    }
+  });
+
+  ws.on('close', () => {
+    if (ws.role === 'tv') {
+      broadcastTvCount();
+    }
+  });
+});
+
+const pingTimer = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 25000);
+
+wss.on('close', () => clearInterval(pingTimer));
+
+server.listen(port, '0.0.0.0', () => {
+  console.log(`[whiteboard] HTTP + WS listening on http://0.0.0.0:${port} (data: ${dataDir})`);
+});

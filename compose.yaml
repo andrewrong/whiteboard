@@ -1,0 +1,32 @@
+# Whiteboard web app. crew/foreman sets CREW_SERVICE_DIR and CREW_IMAGE; there is no env file.
+services:
+  whiteboard:
+    build: .
+    image: ${CREW_IMAGE}
+    restart: unless-stopped
+    stop_grace_period: 1s
+    ports:
+      # Loopback only.
+      - "127.0.0.1:28090:8080"
+    environment:
+      - NODE_ENV=production
+      - PORT=8080
+      - DATA_DIR=/app/data
+      - TZ=Asia/Shanghai
+    volumes:
+      # Boards, assets and library; lives outside the repository.
+      - ${CREW_SERVICE_DIR}/data:/app/data
+    mem_limit: 1024m
+    cpus: 2.0
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
