@@ -1,8 +1,8 @@
-# Whiteboard web app. crew/foreman sets CREW_SERVICE_DIR and CREW_IMAGE; there is no env file.
+# Whiteboard web app. crew/foreman sets KEEPER_SERVICE_DIR and KEEPER_IMAGE; there is no env file.
 services:
   whiteboard:
     build: .
-    image: ${CREW_IMAGE}
+    image: ${KEEPER_IMAGE}
     restart: unless-stopped
     stop_grace_period: 1s
     ports:
@@ -15,7 +15,7 @@ services:
       - TZ=Asia/Shanghai
     volumes:
       # Boards, assets and library; lives outside the repository.
-      - ${CREW_SERVICE_DIR}/data:/app/data
+      - ${KEEPER_SERVICE_DIR}/data:/app/data
     mem_limit: 1024m
     cpus: 2.0
     pids_limit: 256
