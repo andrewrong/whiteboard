@@ -196,6 +196,7 @@ export default function ExcalidrawEditor({
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
       if (!libUrl) return;
       try {
+        await sync.flush();
         const res = await importExcalidrawLibraryUrl(libUrl);
         if (cancelled) return;
         await sync.replace(res.libraryItems, { openMenu: true });

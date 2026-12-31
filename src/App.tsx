@@ -14,6 +14,7 @@ import {
 } from './api';
 import { boardReplay, connectBoardPage } from './boardPageEvents';
 import { createBoardSaves } from './boardSave';
+import { flushLibrary } from './librarySync';
 import { claimTabId } from './tabId';
 import { realtime } from './realtime';
 import type { BoardMeta, BoardRecord, BoardType, SaveStatus } from './types';
@@ -140,6 +141,7 @@ export function App() {
         window.history.replaceState(null, '', window.location.pathname);
         if (libUrl) {
           try {
+            await flushLibrary();
             const res = await importExcalidrawLibraryUrl(libUrl);
             showToast(`Installed ${res.importedCount} library items`);
             const existingExcal = list.find((b) => b.type === 'excalidraw');
