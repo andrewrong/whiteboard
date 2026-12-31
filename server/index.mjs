@@ -54,6 +54,71 @@ function sanitizeId(raw) {
   return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
 }
 
+function assetIdOf(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
+}
+
+async function readIfExists(filePath) {
+  try {
+    return await fsp.readFile(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function isValidAssetMeta(raw) {
+  try {
+    const meta = JSON.parse(raw.toString('utf8'));
+    return typeof meta?.contentType === 'string' && meta.contentType !== '';
+  } catch {
+    return false;
+  }
+}
+
+async function writeFileAtomic(targetPath, buf) {
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fsp.writeFile(tmpPath, buf);
+    await fsp.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+// Stores an asset under the hash of its bytes. Saving again repairs a file whose content
+// no longer matches that hash, and metadata that is missing or unusable.
+async function saveAsset(buf, contentType) {
+  const id = assetIdOf(buf);
+  const assetPath = path.join(assetsDir, id);
+  const metaPath = path.join(assetsMetaDir, `${id}.json`);
+  const stored = await readIfExists(assetPath);
+  if (!stored || assetIdOf(stored) !== id) await writeFileAtomic(assetPath, buf);
+  const meta = await readIfExists(metaPath);
+  if (!meta || !isValidAssetMeta(meta)) {
+    await writeJsonAtomic(metaPath, { contentType, size: buf.length, createdAt: Date.now() });
+  }
+  return id;
+}
+
+// An item is saved only if every element that is not deleted passes; a partial item
+// could replace a good one with the same id. Any non-empty type is accepted.
+function hasOnlyValidElements(elements) {
+  return elements.every(
+    (el) => el?.isDeleted || (!!el && typeof el === 'object' && !Array.isArray(el) && typeof el.type === 'string' && el.type !== '')
+  );
+}
+
+// A bare element list (v1, and early v2) becomes a published item without its deleted elements.
+function itemFromGroup(group, created) {
+  if (!hasOnlyValidElements(group)) return null;
+  const elements = group.filter((el) => !el.isDeleted);
+  if (elements.length === 0) return null;
+  const id = 'lib_' + crypto.createHash('sha1').update(JSON.stringify(elements.map((e) => e.id))).digest('hex').slice(0, 16);
+  return { id, status: 'published', created, elements };
+}
+
 // Normalize both v1 (`library: Element[][]`) and v2 (`libraryItems: LibraryItem[]`) .excalidrawlib formats
 function normalizeLibraryItems(rawJson) {
   if (!rawJson || typeof rawJson !== 'object') return [];
@@ -63,12 +128,9 @@ function normalizeLibraryItems(rawJson) {
   if (Array.isArray(rawJson.libraryItems)) {
     for (const item of rawJson.libraryItems) {
       if (Array.isArray(item)) {
-        const elems = item.filter((el) => el && typeof el === 'object' && !el.isDeleted);
-        if (elems.length > 0) {
-          const id = 'lib_' + crypto.createHash('sha1').update(JSON.stringify(elems.map((e) => e.id))).digest('hex').slice(0, 16);
-          out.push({ id, status: 'published', created: now, elements: elems });
-        }
-      } else if (item && Array.isArray(item.elements) && item.elements.length > 0) {
+        const fromGroup = itemFromGroup(item, now);
+        if (fromGroup) out.push(fromGroup);
+      } else if (item && Array.isArray(item.elements) && item.elements.length > 0 && hasOnlyValidElements(item.elements)) {
         const id =
           item.id ||
           'lib_' + crypto.createHash('sha1').update(JSON.stringify(item.elements.map((e) => e.id))).digest('hex').slice(0, 16);
@@ -83,33 +145,59 @@ function normalizeLibraryItems(rawJson) {
     }
   } else if (Array.isArray(rawJson.library)) {
     for (const group of rawJson.library) {
-      if (Array.isArray(group)) {
-        const elems = group.filter((el) => el && typeof el === 'object' && !el.isDeleted);
-        if (elems.length > 0) {
-          const id = 'lib_' + crypto.createHash('sha1').update(JSON.stringify(elems.map((e) => e.id))).digest('hex').slice(0, 16);
-          out.push({ id, status: 'published', created: now, elements: elems });
-        }
-      }
+      const fromGroup = Array.isArray(group) ? itemFromGroup(group, now) : null;
+      if (fromGroup) out.push(fromGroup);
     }
   }
   return out;
 }
 
+// A missing file is an empty library. A file that cannot be understood is returned as
+// `corrupt` bytes so that a writer can keep a copy. Any other read failure throws.
+async function readLibraryFile() {
+  const raw = await readIfExists(libraryFilePath);
+  if (!raw) return { items: [], corrupt: null };
+  try {
+    const { libraryItems } = JSON.parse(raw.toString('utf8'));
+    if (Array.isArray(libraryItems)) return { items: libraryItems, corrupt: null };
+  } catch {
+    // Unparsable: corrupt, as below.
+  }
+  return { items: [], corrupt: raw };
+}
+
 async function readSavedLibrary() {
   try {
-    if (!fs.existsSync(libraryFilePath)) return [];
-    const raw = await fsp.readFile(libraryFilePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed.libraryItems) ? parsed.libraryItems : [];
-  } catch {
+    const { items, corrupt } = await readLibraryFile();
+    if (corrupt) console.error('[library] saved library is corrupt; showing an empty one');
+    return items;
+  } catch (err) {
+    console.error('[library] read failed:', err.code || err.name);
     return [];
   }
 }
 
+async function backupCorruptLibrary(bytes) {
+  const backupPath = `${libraryFilePath}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    // 'wx' never replaces an earlier backup.
+    await fsp.writeFile(backupPath, bytes, { flag: 'wx' });
+  } catch (err) {
+    if (err.code !== 'EEXIST') await fsp.rm(backupPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+// `previous` is what readLibraryFile returned for the file about to be replaced.
+async function writeLibrary(previous, libraryItems) {
+  if (previous.corrupt) await backupCorruptLibrary(previous.corrupt);
+  await writeJsonAtomic(libraryFilePath, { type: 'excalidrawlib', version: 2, libraryItems });
+}
+
 async function mergeAndSaveLibrary(newItems) {
-  const existing = await readSavedLibrary();
+  const previous = await readLibraryFile();
   const byId = new Map();
-  for (const item of existing) {
+  for (const item of previous.items) {
     if (item && item.id) byId.set(item.id, item);
   }
   let addedCount = 0;
@@ -120,11 +208,7 @@ async function mergeAndSaveLibrary(newItems) {
     }
   }
   const merged = Array.from(byId.values());
-  await writeJsonAtomic(libraryFilePath, {
-    type: 'excalidrawlib',
-    version: 2,
-    libraryItems: merged,
-  });
+  await writeLibrary(previous, merged);
   return { libraryItems: merged, addedCount };
 }
 
@@ -199,12 +283,16 @@ app.get('/api/library', async (_req, res) => {
 
 app.put('/api/library', async (req, res) => {
   try {
-    const normalized = normalizeLibraryItems({ libraryItems: req.body?.libraryItems || [] });
-    await writeJsonAtomic(libraryFilePath, {
-      type: 'excalidrawlib',
-      version: 2,
-      libraryItems: normalized,
-    });
+    const requested = req.body?.libraryItems;
+    if (!Array.isArray(requested)) {
+      return res.status(400).json({ error: 'libraryItems must be an array' });
+    }
+    // An empty list clears the library; a list with nothing usable in it is a mistake.
+    const normalized = normalizeLibraryItems({ libraryItems: requested });
+    if (requested.length > 0 && normalized.length === 0) {
+      return res.status(400).json({ error: 'No valid Excalidraw library items found' });
+    }
+    await writeLibrary(await readLibraryFile(), normalized);
     broadcastAll({ type: 'library-updated', count: normalized.length });
     res.json({ ok: true, libraryItems: normalized });
   } catch (err) {
@@ -474,13 +562,7 @@ app.post(
         String(req.headers['x-asset-type'] || req.headers['content-type'] || 'application/octet-stream')
           .split(';')[0]
           .trim();
-      const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
-      const assetPath = path.join(assetsDir, hash);
-      const metaPath = path.join(assetsMetaDir, `${hash}.json`);
-      if (!fs.existsSync(assetPath)) {
-        await fsp.writeFile(assetPath, buf);
-        await writeJsonAtomic(metaPath, { contentType, size: buf.length, createdAt: Date.now() });
-      }
+      const hash = await saveAsset(buf, contentType);
       res.status(201).json({ id: hash, url: `/api/assets/${hash}`, contentType });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -543,17 +625,7 @@ app.post(
         const pngBuf = await fsp.readFile(path.join(tmpDir, files[i]));
         const width = pngBuf.length >= 24 ? pngBuf.readUInt32BE(16) : 1200;
         const height = pngBuf.length >= 24 ? pngBuf.readUInt32BE(20) : 1600;
-        const hash = crypto.createHash('sha256').update(pngBuf).digest('hex').slice(0, 24);
-        const assetPath = path.join(assetsDir, hash);
-        const metaPath = path.join(assetsMetaDir, `${hash}.json`);
-        if (!fs.existsSync(assetPath)) {
-          await fsp.writeFile(assetPath, pngBuf);
-          await writeJsonAtomic(metaPath, {
-            contentType: 'image/png',
-            size: pngBuf.length,
-            createdAt: Date.now(),
-          });
-        }
+        const hash = await saveAsset(pngBuf, 'image/png');
         pages.push({
           pageNumber: fromPage + i,
           id: hash,
