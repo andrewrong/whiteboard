@@ -32,12 +32,15 @@ const lastViewportByBoard = new Map();
 let cachedCatalog = { fetchedAt: 0, items: null };
 
 function toMeta(parsed) {
+  const updatedAt = parsed.updatedAt || Date.now();
   return {
     id: parsed.id,
     title: parsed.title || 'Untitled Board',
     type: parsed.type === 'excalidraw' ? 'excalidraw' : 'tldraw',
     createdAt: parsed.createdAt || parsed.updatedAt || Date.now(),
-    updatedAt: parsed.updatedAt || Date.now(),
+    updatedAt,
+    // Records written before the content had a time of its own only have updatedAt.
+    contentUpdatedAt: parsed.contentUpdatedAt || updatedAt,
     pageCount: parsed.pageCount ?? 1,
     itemCount: parsed.itemCount ?? 0,
     gridEnabled: Boolean(parsed.gridEnabled),
@@ -502,7 +505,9 @@ async function applyBoardUpdate(id, payload) {
   const raw = await fsp.readFile(filePath, 'utf8');
   const existing = JSON.parse(raw);
 
-  const updated = { ...existing };
+  // contentUpdatedAt moves only with `data`: a backup of content must not look stale
+  // because the title or the grid was saved.
+  const updated = { ...existing, contentUpdatedAt: existing.contentUpdatedAt ?? existing.updatedAt };
   let touchedContent = false;
 
   if (typeof payload.title === 'string') {
@@ -529,6 +534,7 @@ async function applyBoardUpdate(id, payload) {
   }
   if (touchedContent && !payload.preserveTimestamp) {
     updated.updatedAt = Date.now();
+    if (payload.data !== undefined) updated.contentUpdatedAt = updated.updatedAt;
   }
 
   await writeJsonAtomic(filePath, updated);
@@ -581,6 +587,7 @@ app.post('/api/boards/:id/duplicate', async (req, res) => {
       title: `${source.title} (Copy)`.slice(0, 80),
       createdAt: now,
       updatedAt: now,
+      contentUpdatedAt: now,
     };
     await writeJsonAtomic(path.join(boardsDir, `${newId}.json`), copy);
     const meta = toMeta(copy);

@@ -1,13 +1,13 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { serveApp } from './listen.mjs';
 
 const dataDir = await mkdtemp(path.join(os.tmpdir(), 'wb-roundtrip-'));
 process.env.DATA_DIR = dataDir;
-const { app } = await import('../server/index.mjs');
+const { app, saveBoardUpdate } = await import('../server/index.mjs');
 const http = await serveApp(app);
 after(async () => {
   http.close();
@@ -53,4 +53,21 @@ test('a saved board reads back unchanged and leaves other boards alone', { skip:
   assert.equal(saved.title, '示例画板');
   assert.equal(saved.itemCount, 5000);
   assert.deepEqual(await boardFilesExcept(target.id), others);
+});
+
+test('saving the title or the grid keeps the time of the content', async () => {
+  // covers: A3
+  const id = 'timed';
+  // A record written before the content had a time of its own.
+  await writeFile(path.join(boardsDir, `${id}.json`), JSON.stringify({ id, title: 'Timed', updatedAt: 400, data: null }));
+  const stored = async () => JSON.parse(await readFile(path.join(boardsDir, `${id}.json`), 'utf8'));
+
+  assert.equal((await saveBoardUpdate(id, { title: 'Renamed' })).contentUpdatedAt, 400);
+  assert.equal((await saveBoardUpdate(id, { gridEnabled: false })).contentUpdatedAt, 400);
+  assert.equal((await stored()).contentUpdatedAt, 400);
+
+  const saved = await saveBoardUpdate(id, { data: { n: 1 } });
+  assert.ok(saved.contentUpdatedAt > 400);
+  assert.equal(saved.contentUpdatedAt, saved.updatedAt);
+  assert.equal((await stored()).contentUpdatedAt, saved.updatedAt);
 });

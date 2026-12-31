@@ -1,16 +1,19 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  backupStorage,
+  beaconBoard,
   createBoard,
   deleteBoard,
   duplicateBoard,
   fetchBoard,
   fetchBoards,
-  flushBoardBeacon,
   importExcalidrawLibraryUrl,
   updateBoard,
   uploadPdfAndRender,
   type RenderedPdfPage,
 } from './api';
+import { createBoardSaves } from './boardSave';
+import { claimTabId, keepTabId, releaseTabId } from './tabId';
 import { realtime } from './realtime';
 import type { BoardMeta, BoardRecord, BoardType, SaveStatus } from './types';
 import { Bookshelf } from './components/Bookshelf';
@@ -68,23 +71,39 @@ export function App() {
   const pdfInserterRef = useRef<((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const saveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const dirtyRef = useRef(false);
-  const pendingPayloadRef = useRef<{
-    data: any;
-    pageCount: number;
-    itemCount: number;
-  } | null>(null);
-  const flushGetterRef = useRef<
-    (() => { data: any; pageCount: number; itemCount: number } | null) | null
-  >(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3500);
   }, []);
+
+  // Read by the save callbacks, which outlive the render that created them.
+  const activeBoardIdRef = useRef(activeBoardId);
+  activeBoardIdRef.current = activeBoardId;
+
+  const showSaveStatus = useCallback((status: SaveStatus) => {
+    setSaveStatus(status === 'error' && !navigator.onLine ? 'offline' : status);
+  }, []);
+
+  const [saves] = useState(() =>
+    createBoardSaves({
+      tabId: claimTabId(),
+      send: updateBoard,
+      beacon: beaconBoard,
+      storage: backupStorage,
+      now: () => Date.now(),
+      setTimer: (run, ms) => window.setTimeout(run, ms),
+      clearTimer: (id) => window.clearTimeout(id),
+      isVisible: () => document.visibilityState === 'visible',
+      notify: showToast,
+      onStatus: (boardId, status) => {
+        if (boardId === activeBoardIdRef.current) showSaveStatus(status);
+      },
+      onSaved: (meta) => setBoards((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]),
+    })
+  );
 
   const effectiveBoardId = routeMode === 'tv' ? tvStageBoardId : activeBoardId;
 
@@ -140,6 +159,8 @@ export function App() {
 
   useEffect(() => {
     const onNavChange = () => {
+      // Back and forward hand unsaved changes over before the board changes.
+      saves.flushAll();
       // Do NOT leave board view if hash changed to #addLibrary=...
       if ((window.location.hash || '').includes('addLibrary=') && activeBoardId) {
         return;
@@ -154,7 +175,7 @@ export function App() {
       window.removeEventListener('popstate', onNavChange);
       window.removeEventListener('hashchange', onNavChange);
     };
-  }, [activeBoardId]);
+  }, [activeBoardId, saves]);
 
   useEffect(() => {
     const role = routeMode === 'tv' ? 'tv' : 'presenter';
@@ -194,16 +215,15 @@ export function App() {
     let cancelled = false;
     setBoardLoading(true);
     setBoardError(null);
-    dirtyRef.current = false;
-    pendingPayloadRef.current = null;
 
-    fetchBoard(effectiveBoardId)
+    saves
+      .open(effectiveBoardId, fetchBoard)
       .then((rec) => {
         if (cancelled) return;
         setCurrentBoard(rec);
         setGridEnabled(Boolean(rec.gridEnabled));
         setHeaderTitleDraft(rec.title);
-        setSaveStatus('saved');
+        showSaveStatus(saves.board(rec.id).status());
       })
       .catch((err: any) => {
         if (cancelled) return;
@@ -215,87 +235,47 @@ export function App() {
 
     return () => {
       cancelled = true;
+      void saves.board(effectiveBoardId).flush();
     };
-  }, [effectiveBoardId]);
+  }, [effectiveBoardId, saves, showSaveStatus]);
 
   const flushPendingSaveNow = useCallback(async () => {
-    if (routeMode === 'tv' || !activeBoardId || !dirtyRef.current) return;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const payload = pendingPayloadRef.current || flushGetterRef.current?.();
-    if (!payload) return;
-
-    dirtyRef.current = false;
-    setSaveStatus('saving');
-    try {
-      const meta = await updateBoard(activeBoardId, payload);
-      setSaveStatus('saved');
-      setBoards((prev) => {
-        const rest = prev.filter((b) => b.id !== meta.id);
-        return [meta, ...rest];
-      });
-    } catch {
-      dirtyRef.current = true;
-      setSaveStatus(navigator.onLine ? 'error' : 'offline');
-    }
-  }, [routeMode, activeBoardId]);
+    if (routeMode === 'tv' || !activeBoardId) return;
+    await saves.board(activeBoardId).flush();
+  }, [routeMode, activeBoardId, saves]);
 
   useEffect(() => {
-    if (routeMode === 'tv' || !activeBoardId) return;
-
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && dirtyRef.current) {
-        const payload = pendingPayloadRef.current || flushGetterRef.current?.();
-        if (payload) {
-          flushBoardBeacon(activeBoardId, payload);
-          dirtyRef.current = false;
-        }
-      }
+      if (document.visibilityState === 'hidden') saves.flushAll();
     };
-
     const onPageHide = () => {
-      if (dirtyRef.current) {
-        const payload = pendingPayloadRef.current || flushGetterRef.current?.();
-        if (payload) {
-          flushBoardBeacon(activeBoardId, payload);
-          dirtyRef.current = false;
-        }
-      }
+      keepTabId();
+      saves.pagehide();
     };
-
-    const onOnline = () => {
-      if (dirtyRef.current) {
-        flushPendingSaveNow();
-      }
+    const onPageShow = (e: PageTransitionEvent) => {
+      releaseTabId();
+      if (e.persisted) saves.flushAll();
     };
+    const onOnline = () => saves.flushAll();
 
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     window.addEventListener('online', onOnline);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
       window.removeEventListener('online', onOnline);
     };
-  }, [routeMode, activeBoardId, flushPendingSaveNow]);
+  }, [saves]);
 
   const handleSnapshotChange = useCallback(
-    (data: any, pageCount: number, itemCount: number) => {
-      if (routeMode === 'tv' || !activeBoardId) return;
-      dirtyRef.current = true;
-      pendingPayloadRef.current = { data, pageCount, itemCount };
-      setSaveStatus('saving');
-
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-      }
-      saveTimerRef.current = window.setTimeout(() => {
-        flushPendingSaveNow();
-      }, 750);
+    (boardId: string, data: unknown, pageCount: number, itemCount: number) => {
+      if (routeMode === 'tv') return;
+      saves.board(boardId).change({ data, pageCount, itemCount });
     },
-    [routeMode, activeBoardId, flushPendingSaveNow]
+    [routeMode, saves]
   );
 
   const handleAutoActivatePen = useCallback(() => {
@@ -309,14 +289,10 @@ export function App() {
     const next = !gridEnabled;
     setGridEnabled(next);
     if (activeBoardId) {
-      try {
-        const meta = await updateBoard(activeBoardId, { gridEnabled: next });
-        setBoards((prev) => prev.map((b) => (b.id === meta.id ? meta : b)));
-      } catch {
-        // ignore
-      }
+      saves.board(activeBoardId).change({ gridEnabled: next });
+      await saves.board(activeBoardId).flush();
     }
-  }, [activeBoardId, gridEnabled]);
+  }, [activeBoardId, gridEnabled, saves]);
 
   const handleBackToBookshelf = useCallback(async () => {
     await flushPendingSaveNow();
@@ -335,13 +311,9 @@ export function App() {
       return;
     }
     setCurrentBoard({ ...currentBoard, title: trimmed });
-    try {
-      const meta = await updateBoard(activeBoardId, { title: trimmed });
-      setBoards((prev) => prev.map((b) => (b.id === meta.id ? meta : b)));
-    } catch {
-      // ignore
-    }
-  }, [activeBoardId, currentBoard, headerTitleDraft]);
+    saves.board(activeBoardId).change({ title: trimmed });
+    await saves.board(activeBoardId).flush();
+  }, [activeBoardId, currentBoard, headerTitleDraft, saves]);
 
 
   const handlePdfFileChange = useCallback(
@@ -416,8 +388,9 @@ export function App() {
                   palmRejection={false}
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
-                  onChangeSnapshot={handleSnapshotChange}
-                  registerFlushGetter={() => {}}
+                  onChangeSnapshot={(data, pageCount, itemCount) =>
+                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                  }
                 />
               ) : (
                 <ExcalidrawEditor
@@ -427,8 +400,9 @@ export function App() {
                   palmRejection={false}
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
-                  onChangeSnapshot={handleSnapshotChange}
-                  registerFlushGetter={() => {}}
+                  onChangeSnapshot={(data, pageCount, itemCount) =>
+                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                  }
                 />
               )}
             </Suspense>
@@ -455,8 +429,8 @@ export function App() {
             openBoard(created.id);
           }}
           onRename={async (id, title) => {
-            const updated = await updateBoard(id, { title });
-            setBoards((prev) => prev.map((b) => (b.id === id ? updated : b)));
+            saves.board(id).change({ title });
+            await saves.board(id).flush();
           }}
           onDuplicate={async (id) => {
             const copy = await duplicateBoard(id);
@@ -464,6 +438,7 @@ export function App() {
           }}
           onDelete={async (id) => {
             await deleteBoard(id);
+            saves.discard(id);
             setBoards((prev) => prev.filter((b) => b.id !== id));
           }}
           onRefresh={loadBoardsList}
@@ -640,10 +615,9 @@ export function App() {
                 palmRejection={palmRejection}
                 gridEnabled={gridEnabled}
                 onAutoActivatePen={handleAutoActivatePen}
-                onChangeSnapshot={handleSnapshotChange}
-                registerFlushGetter={(fn) => {
-                  flushGetterRef.current = fn;
-                }}
+                onChangeSnapshot={(data, pageCount, itemCount) =>
+                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                }
                 registerPdfInserter={(fn) => {
                   pdfInserterRef.current = fn;
                 }}
@@ -659,10 +633,9 @@ export function App() {
                 onCloseLibraryModal={() => setLibraryModalOpen(false)}
                 onToast={showToast}
                 onAutoActivatePen={handleAutoActivatePen}
-                onChangeSnapshot={handleSnapshotChange}
-                registerFlushGetter={(fn) => {
-                  flushGetterRef.current = fn;
-                }}
+                onChangeSnapshot={(data, pageCount, itemCount) =>
+                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                }
                 registerPdfInserter={(fn) => {
                   pdfInserterRef.current = fn;
                 }}
