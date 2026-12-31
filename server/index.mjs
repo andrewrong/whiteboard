@@ -712,6 +712,7 @@ app.delete('/api/boards/:id', async (req, res) => {
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   try {
     await withBoardQueue(id, () => deleteBoard(id));
+    broadcastToBoard(id, { type: 'board-deleted', boardId: id });
     res.json({ ok: true });
   } catch (err) {
     sendServerError(res, err, 'Failed to delete board');

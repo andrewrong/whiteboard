@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { AssetRecordType, PageRecordType, Tldraw, createShapeId, type Editor } from 'tldraw';
+import { AssetRecordType, PageRecordType, Tldraw, createShapeId, type Editor, type TLRecord } from 'tldraw';
 import 'tldraw/tldraw.css';
 import assetUrls from '../tldrawAssetUrls.json';
 import { uploadDataUrlAsset, type RenderedPdfPage } from '../api';
+import { isRecord, sameJson } from '../backupReplay';
+import { createPointerIdle } from '../pointerIdle';
+import type { BoardContent, RegisterContent } from '../reconnectSync';
 import { realtime } from '../realtime';
 import { LaserOverlay } from '../components/LaserOverlay';
 
@@ -15,6 +18,47 @@ interface TldrawEditorProps {
   onAutoActivatePen: () => void;
   onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number) => void;
   registerPdfInserter?: (fn: ((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null) => void;
+  registerContent: RegisterContent;
+}
+
+/** The content as it is saved. */
+function snapshotOf(editor: Editor) {
+  const snapshot = editor.store.getSnapshot();
+  const records = Object.values(snapshot.store || {}) as any[];
+  const pageCount = records.filter((r) => r.typeName === 'page').length || 1;
+  const itemCount = records.filter((r) => r.typeName === 'shape').length || 0;
+  return { data: snapshot, pageCount, itemCount };
+}
+
+/** The content for a reconnect to read and replace. */
+function contentOf(editor: Editor, whenIdle: () => Promise<void>): BoardContent {
+  return {
+    read: () => snapshotOf(editor),
+    // As remote changes these are not saved or sent back; the camera and selection stay.
+    apply: (data) => {
+      if (isRecord(data) && isRecord(data.store)) {
+        const next = data.store;
+        editor.store.mergeRemoteChanges(() => {
+          const current: Record<string, unknown> = editor.store.getSnapshot().store;
+          const toPut = Object.entries(next).filter(([id, record]) => !sameJson(current[id], record));
+          const toRemove = Object.keys(current).filter((id) => !(id in next));
+          // The store validates each record.
+          editor.store.put(toPut.map(([, record]) => record as TLRecord));
+          editor.store.remove(toRemove as TLRecord['id'][]);
+        });
+      }
+      return snapshotOf(editor);
+    },
+    normalize: (data) => {
+      try {
+        return editor.store.migrateSnapshot(data as Parameters<Editor['store']['migrateSnapshot']>[0]);
+      } catch {
+        // No content yet, or of another schema: the merge sees that for itself.
+        return data;
+      }
+    },
+    whenIdle,
+  };
 }
 
 export default function TldrawEditor({
@@ -26,6 +70,7 @@ export default function TldrawEditor({
   onAutoActivatePen,
   onChangeSnapshot,
   registerPdfInserter,
+  registerContent,
 }: TldrawEditorProps) {
   const editorRef = useRef<Editor | null>(null);
   const isHydratingRef = useRef(true);
@@ -37,11 +82,7 @@ export default function TldrawEditor({
   const extractCurrentPayload = useCallback(() => {
     const editor = editorRef.current;
     if (!editor || isTvViewer) return null;
-    const snapshot = editor.store.getSnapshot();
-    const records = Object.values(snapshot.store || {}) as any[];
-    const pageCount = records.filter((r) => r.typeName === 'page').length || 1;
-    const itemCount = records.filter((r) => r.typeName === 'shape').length || 0;
-    return { data: snapshot, pageCount, itemCount };
+    return snapshotOf(editor);
   }, [isTvViewer]);
 
   // Register PDF page importer for Handwriting (tldraw): auto-locks background images & supports multi-page!
@@ -354,7 +395,12 @@ export default function TldrawEditor({
         { scope: 'session' }
       );
 
+      const pointers = createPointerIdle(window, (run) => window.setTimeout(run, 50));
+      const unregister = registerContent(boardId, 'tldraw', contentOf(editor, pointers.whenIdle));
+
       return () => {
+        unregister();
+        pointers.dispose();
         unlistenUserDoc();
         unlistenSession();
       };

@@ -14,6 +14,7 @@ import {
 } from './api';
 import { boardReplay, connectBoardPage } from './boardPageEvents';
 import { createBoardSaves } from './boardSave';
+import { createReconnectSync, type BoardContent, type RegisterContent } from './reconnectSync';
 import { flushLibrary } from './librarySync';
 import { claimTabId } from './tabId';
 import { realtime } from './realtime';
@@ -89,8 +90,21 @@ export function App() {
     setSaveStatus(status === 'error' && !navigator.onLine ? 'offline' : status);
   }, []);
 
-  const [saves] = useState(() =>
-    createBoardSaves({
+  // Read by the reconnect sync, which outlives the render that created it.
+  const contentRef = useRef<{ boardId: string; type: BoardType; content: BoardContent } | null>(null);
+  const isTvRef = useRef(routeMode === 'tv');
+  isTvRef.current = routeMode === 'tv';
+
+  const registerContent = useCallback<RegisterContent>((boardId, type, content) => {
+    contentRef.current = { boardId, type, content };
+    return () => {
+      if (contentRef.current?.content === content) contentRef.current = null;
+    };
+  }, []);
+
+  const [{ saves, reconnect }] = useState(() => {
+    const saves = createBoardSaves({
+      holds: (boardId) => reconnect.holds(boardId),
       tabId: claimTabId(),
       send: updateBoard,
       beacon: beaconBoard,
@@ -100,12 +114,30 @@ export function App() {
       clearTimer: (id) => window.clearTimeout(id),
       isVisible: () => document.visibilityState === 'visible',
       notify: showToast,
+      onDeleted: (boardId) => realtime.drop(boardId),
       onStatus: (boardId, status) => {
         if (boardId === activeBoardIdRef.current) showSaveStatus(status);
       },
       onSaved: (meta) => setBoards((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]),
-    })
-  );
+    });
+    const reconnect = createReconnectSync({
+      current: () => {
+        const shown = contentRef.current;
+        return shown && { ...shown, isTv: isTvRef.current, save: saves.board(shown.boardId) };
+      },
+      read: fetchBoard,
+    });
+    return { saves, reconnect };
+  });
+
+  useEffect(() => {
+    const unsubscribe = realtime.onStatus(reconnect.status);
+    window.addEventListener('online', reconnect.online);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('online', reconnect.online);
+    };
+  }, [reconnect]);
 
   const effectiveBoardId = routeMode === 'tv' ? tvStageBoardId : activeBoardId;
 
@@ -195,6 +227,9 @@ export function App() {
         }
       } else if (msg.type === 'stage-change') {
         setTvStageBoardId(msg.boardId || null);
+      } else if (msg.type === 'board-deleted' && typeof msg.boardId === 'string') {
+        // A TV saves nothing, so it has nothing to stop.
+        if (!isTvRef.current) saves.board(msg.boardId).deleted();
       } else if (msg.type === 'board-meta' && msg.boardId === effectiveBoardId) {
         if (typeof msg.gridEnabled === 'boolean') setGridEnabled(msg.gridEnabled);
         if (typeof msg.title === 'string') {
@@ -206,7 +241,7 @@ export function App() {
       unsubStatus();
       unsubMsg();
     };
-  }, [effectiveBoardId]);
+  }, [effectiveBoardId, saves]);
 
   useEffect(() => {
     if (!effectiveBoardId) {
@@ -375,6 +410,7 @@ export function App() {
                   palmRejection={false}
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
+                  registerContent={registerContent}
                   onChangeSnapshot={(data, pageCount, itemCount) =>
                     handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
                   }
@@ -387,6 +423,7 @@ export function App() {
                   palmRejection={false}
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
+                  registerContent={registerContent}
                   onChangeSnapshot={(data, pageCount, itemCount) =>
                     handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
                   }
@@ -427,8 +464,7 @@ export function App() {
             setBoards((prev) => [copy, ...prev]);
           }}
           onDelete={async (id) => {
-            await deleteBoard(id);
-            saves.discard(id);
+            await saves.remove(id, deleteBoard);
             setBoards((prev) => prev.filter((b) => b.id !== id));
           }}
           onRefresh={loadBoardsList}
@@ -605,6 +641,7 @@ export function App() {
                 palmRejection={palmRejection}
                 gridEnabled={gridEnabled}
                 onAutoActivatePen={handleAutoActivatePen}
+                registerContent={registerContent}
                 onChangeSnapshot={(data, pageCount, itemCount) =>
                   handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
                 }
@@ -623,6 +660,7 @@ export function App() {
                 onCloseLibraryModal={() => setLibraryModalOpen(false)}
                 onToast={showToast}
                 onAutoActivatePen={handleAutoActivatePen}
+                registerContent={registerContent}
                 onChangeSnapshot={(data, pageCount, itemCount) =>
                   handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
                 }
