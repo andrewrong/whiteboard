@@ -49,8 +49,13 @@ function toMeta(parsed) {
 
 async function writeJsonAtomic(targetPath, obj) {
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-  await fsp.writeFile(tmpPath, JSON.stringify(obj), 'utf8');
-  await fsp.rename(tmpPath, targetPath);
+  try {
+    await fsp.writeFile(tmpPath, JSON.stringify(obj), 'utf8');
+    await fsp.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 // Tasks with the same key run one at a time in the order they were queued; different keys
@@ -78,19 +83,39 @@ function withLibraryQueue(task) {
   return enqueue('library', task);
 }
 
-function sanitizeId(raw) {
-  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-}
-
-// HTTP routes refuse a bad id instead of rewriting it, which could name another board.
+// A bad id is refused or ignored, never rewritten: the result could name another board.
 function isValidId(raw) {
   return /^[a-zA-Z0-9_-]{1,64}$/.test(raw);
 }
 
-// A save may leave `data` out; if it sends it, anything but an object would wipe the content.
+// Error messages name paths on this machine, so they go to the log and never to the client.
+function logFailure(what, err) {
+  console.error(`[server] ${what}:`, err.message);
+}
+
+function sendServerError(res, err, what) {
+  logFailure(what, err);
+  res.status(500).json({ error: what });
+}
+
+// A case-insensitive disk opens another board's file for an id that differs only in case, so
+// the name is compared with the directory listing. Call both helpers inside the board's queue.
+async function hasBoardFile(id) {
+  return (await fsp.readdir(boardsDir)).includes(`${id}.json`);
+}
+
+// A board that does not exist is reported as ENOENT.
+async function readBoardFile(id) {
+  if (!(await hasBoardFile(id))) throw Object.assign(new Error('Board not found'), { code: 'ENOENT' });
+  return fsp.readFile(path.join(boardsDir, `${id}.json`), 'utf8');
+}
+
+// A save may leave `data` out; if it sends it, anything but an object with fields would wipe
+// the content.
 function hasInvalidData(payload) {
   const { data } = payload;
-  return data !== undefined && (data === null || typeof data !== 'object' || Array.isArray(data));
+  if (data === undefined) return false;
+  return data === null || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length === 0;
 }
 
 // `save` numbers a request within its source; a request may leave it out.
@@ -284,6 +309,40 @@ async function applyLibraryMerge(newItems) {
   return { libraryItems: merged, addedCount };
 }
 
+// The names that writeJsonAtomic and writeFileAtomic give their temporary files.
+const jsonTmpSuffix = String.raw`\.\d+\.\d+\.[0-9a-z]{1,4}\.tmp`;
+const bytesTmpSuffix = String.raw`\.\d+\.[0-9a-f]{12}\.tmp`;
+const tmpFiles = [
+  [dataDir, new RegExp(String.raw`^excalidraw-library\.json${jsonTmpSuffix}$`)],
+  [boardsDir, new RegExp(String.raw`^[a-zA-Z0-9_-]{1,64}\.json${jsonTmpSuffix}$`)],
+  [assetsDir, new RegExp(String.raw`^[0-9a-f]{24}${bytesTmpSuffix}$`)],
+  [assetsMetaDir, new RegExp(String.raw`^[0-9a-f]{24}\.json${jsonTmpSuffix}$`)],
+];
+
+// A younger file may belong to a write that another process still has in progress.
+const staleTmpAgeMs = 60 * 60 * 1000;
+
+// Removes what writes interrupted by a crash left behind. A failure is only logged: it
+// must not keep the server from starting.
+async function removeStaleTmpFiles() {
+  for (const [dir, pattern] of tmpFiles) {
+    try {
+      for (const name of await fsp.readdir(dir)) {
+        if (!pattern.test(name)) continue;
+        const filePath = path.join(dir, name);
+        try {
+          const stats = await fsp.lstat(filePath);
+          if (stats.isFile() && Date.now() - stats.mtimeMs > staleTmpAgeMs) await fsp.unlink(filePath);
+        } catch (err) {
+          logFailure('Failed to remove a temporary file', err);
+        }
+      }
+    } catch (err) {
+      logFailure('Failed to look for temporary files', err);
+    }
+  }
+}
+
 async function loadInitialIndex() {
   const entries = await fsp.readdir(boardsDir);
   for (const name of entries) {
@@ -327,6 +386,7 @@ async function loadInitialIndex() {
   }
 }
 
+await removeStaleTmpFiles();
 await loadInitialIndex();
 
 const app = express();
@@ -352,9 +412,7 @@ app.get('/api/library', async (_req, res) => {
   try {
     res.json({ libraryItems: await readSavedLibrary() });
   } catch (err) {
-    console.error('[library] read failed:', err.code || err.name);
-    // The error message holds the server path, so it is not sent.
-    res.status(500).json({ error: 'Failed to read library' });
+    sendServerError(res, err, 'Failed to read library');
   }
 });
 
@@ -373,7 +431,7 @@ app.put('/api/library', async (req, res) => {
     broadcastAll({ type: 'library-updated', count: normalized.length });
     res.json({ ok: true, libraryItems: normalized });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendServerError(res, err, 'Failed to save library');
   }
 });
 
@@ -417,7 +475,7 @@ app.post('/api/library/import', async (req, res) => {
       libraryItems,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message || 'Failed to import library' });
+    sendServerError(res, err, 'Failed to import library');
   }
 });
 
@@ -500,21 +558,20 @@ app.post('/api/boards', async (req, res) => {
     setActiveStage(id);
     res.status(201).json({ board: meta });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendServerError(res, err, 'Failed to create board');
   }
 });
 
 app.get('/api/boards/:id', async (req, res) => {
   const id = req.params.id;
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
-  const filePath = path.join(boardsDir, `${id}.json`);
   try {
-    const raw = await fsp.readFile(filePath, 'utf8');
+    const raw = await withBoardQueue(id, () => readBoardFile(id));
     res.setHeader('Cache-Control', 'no-store');
     res.type('application/json').send(raw);
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
-    res.status(500).json({ error: err.message });
+    sendServerError(res, err, 'Failed to load board');
   }
 });
 
@@ -524,7 +581,7 @@ function saveBoardUpdate(id, payload) {
 
 async function applyBoardUpdate(id, payload) {
   const filePath = path.join(boardsDir, `${id}.json`);
-  const raw = await fsp.readFile(filePath, 'utf8');
+  const raw = await readBoardFile(id);
   const existing = JSON.parse(raw);
 
   // contentUpdatedAt moves only with `data`: a backup of content must not look stale
@@ -573,14 +630,17 @@ async function applyBoardUpdate(id, payload) {
 app.put('/api/boards/:id', async (req, res) => {
   const id = req.params.id;
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
-  if (hasInvalidData(req.body || {})) return res.status(400).json({ error: 'data must be an object' });
+  // express.json leaves any other type unparsed, so the save would succeed and store nothing.
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (contentType !== 'application/json') return res.status(415).json({ error: 'Content-Type must be application/json' });
+  if (hasInvalidData(req.body || {})) return res.status(400).json({ error: 'data must be a non-empty object' });
   if (hasInvalidSave(req.body || {})) return res.status(400).json({ error: 'Invalid save number' });
   try {
     const meta = await saveBoardUpdate(id, req.body || {});
     res.json({ ok: true, board: meta });
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
-    res.status(500).json({ error: err.message });
+    sendServerError(res, err, 'Failed to save board');
   }
 });
 
@@ -595,7 +655,9 @@ app.post(
       if (hasInvalidData(payload || {}) || hasInvalidSave(payload || {})) return res.status(400).end();
       await saveBoardUpdate(id, payload || {});
       res.status(204).end();
-    } catch {
+    } catch (err) {
+      if (err.code === 'ENOENT') return res.status(404).end();
+      logFailure('Failed to save board', err);
       res.status(500).end();
     }
   }
@@ -605,7 +667,7 @@ app.post('/api/boards/:id/duplicate', async (req, res) => {
   const id = req.params.id;
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   try {
-    const raw = await fsp.readFile(path.join(boardsDir, `${id}.json`), 'utf8');
+    const raw = await withBoardQueue(id, () => readBoardFile(id));
     // The copy has received no saves of its own.
     const { recentSaves: _, ...source } = JSON.parse(raw);
     const now = Date.now();
@@ -624,16 +686,18 @@ app.post('/api/boards/:id/duplicate', async (req, res) => {
     res.status(201).json({ board: meta });
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
-    res.status(500).json({ error: err.message });
+    sendServerError(res, err, 'Failed to duplicate board');
   }
 });
 
 // The board leaves the list only once its file is gone.
 async function deleteBoard(id) {
-  try {
-    await fsp.unlink(path.join(boardsDir, `${id}.json`));
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+  if (await hasBoardFile(id)) {
+    try {
+      await fsp.unlink(path.join(boardsDir, `${id}.json`));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
   }
   boardsIndex.delete(id);
   lastViewportByBoard.delete(id);
@@ -650,7 +714,7 @@ app.delete('/api/boards/:id', async (req, res) => {
     await withBoardQueue(id, () => deleteBoard(id));
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendServerError(res, err, 'Failed to delete board');
   }
 });
 
@@ -668,7 +732,7 @@ app.post(
       const hash = await saveAsset(buf, contentType);
       res.status(201).json({ id: hash, url: `/api/assets/${hash}`, contentType });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      sendServerError(res, err, 'Failed to save asset');
     }
   }
 );
@@ -679,8 +743,9 @@ app.post(
   '/api/pdf/render',
   express.raw({ type: '*/*', limit: '100mb' }),
   async (req, res) => {
-    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wb-pdf-'));
+    let tmpDir;
     try {
+      tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wb-pdf-'));
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
       if (!buf.length) return res.status(400).json({ error: 'Empty PDF file' });
 
@@ -750,7 +815,7 @@ app.post(
       console.error('[pdf] render failed:', err.message);
       res.status(500).json({ error: 'Failed to parse PDF file (ensure it is a valid unlocked PDF)' });
     } finally {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 );
@@ -779,8 +844,10 @@ app.get('/api/assets/:id', async (req, res) => {
       res.status(500).end();
     });
     stream.pipe(res);
-  } catch {
-    res.status(404).end();
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).end();
+    logFailure('Failed to read asset', err);
+    res.status(500).end();
   }
 });
 
@@ -862,7 +929,8 @@ wss.on('connection', (ws, req) => {
 
   const url = new URL(req.url || '/ws', 'http://localhost');
   ws.role = url.searchParams.get('role') === 'tv' ? 'tv' : 'presenter';
-  ws.boardId = sanitizeId(url.searchParams.get('boardId') || '') || null;
+  const requested = url.searchParams.get('boardId');
+  ws.boardId = requested && isValidId(requested) ? requested : null;
   ws.isAlive = true;
 
   ws.on('pong', () => {
@@ -899,10 +967,11 @@ wss.on('connection', (ws, req) => {
     if (!msg || typeof msg.type !== 'string') return;
     // The client sends null for "no board"; any other non-string is malformed.
     if (msg.boardId != null && typeof msg.boardId !== 'string') return;
+    if (typeof msg.boardId === 'string' && !isValidId(msg.boardId)) return;
 
     if (msg.type === 'join-board') {
-      const bid = sanitizeId(msg.boardId);
-      ws.boardId = bid || null;
+      const bid = msg.boardId ?? null;
+      ws.boardId = bid;
       if (msg.role === 'tv' || msg.role === 'presenter') {
         const prevRole = ws.role;
         ws.role = msg.role;
@@ -918,14 +987,14 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'present-board') {
-      const bid = sanitizeId(msg.boardId);
+      const bid = msg.boardId;
       if (bid && boardsIndex.has(bid)) {
         setActiveStage(bid);
       }
       return;
     }
 
-    const targetBoard = sanitizeId(msg.boardId || ws.boardId);
+    const targetBoard = msg.boardId ?? ws.boardId;
     if (!targetBoard) return;
 
     if (msg.type === 'viewport') {
@@ -990,4 +1059,4 @@ if (import.meta.main) {
   });
 }
 
-export { app, server, saveBoardUpdate, writeJsonAtomic, mergeAndSaveLibrary, sanitizeId };
+export { app, server, saveBoardUpdate, writeJsonAtomic, mergeAndSaveLibrary };
