@@ -31,7 +31,8 @@ export async function updateBoard(id: string, payload: BoardFields): Promise<Boa
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // Replaying a backup tells a missing board from other failures by the status.
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
   const json = await res.json();
   return json.board;
 }

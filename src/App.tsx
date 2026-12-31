@@ -12,6 +12,7 @@ import {
   uploadPdfAndRender,
   type RenderedPdfPage,
 } from './api';
+import { replayBackups } from './backupReplay';
 import { createBoardSaves } from './boardSave';
 import { claimTabId, keepTabId, releaseTabId } from './tabId';
 import { realtime } from './realtime';
@@ -216,8 +217,21 @@ export function App() {
     setBoardLoading(true);
     setBoardError(null);
 
+    // A TV only shows boards: it leaves the backups to the device that draws.
+    const replay =
+      routeMode === 'tv'
+        ? undefined
+        : (record: BoardRecord) =>
+            replayBackups(record, {
+              storage: backupStorage,
+              save: updateBoard,
+              duplicate: duplicateBoard,
+              onSaved: (meta) => setBoards((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]),
+              notify: showToast,
+            });
+
     saves
-      .open(effectiveBoardId, fetchBoard)
+      .open(effectiveBoardId, fetchBoard, replay)
       .then((rec) => {
         if (cancelled) return;
         setCurrentBoard(rec);
@@ -237,7 +251,7 @@ export function App() {
       cancelled = true;
       void saves.board(effectiveBoardId).flush();
     };
-  }, [effectiveBoardId, saves, showSaveStatus]);
+  }, [effectiveBoardId, routeMode, saves, showSaveStatus, showToast]);
 
   const flushPendingSaveNow = useCallback(async () => {
     if (routeMode === 'tv' || !activeBoardId) return;
@@ -429,6 +443,9 @@ export function App() {
             openBoard(created.id);
           }}
           onRename={async (id, title) => {
+            // So that a backup of a failed rename knows the version it is based on.
+            const listed = boards.find((b) => b.id === id);
+            if (listed) saves.board(id).basedOn(listed);
             saves.board(id).change({ title });
             await saves.board(id).flush();
           }}

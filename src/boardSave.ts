@@ -1,16 +1,10 @@
 // Saves a board's changes, one request at a time. A change counts as saved only when the
 // server has confirmed it. No React or DOM here: everything outside is passed in.
+import { BACKUP_PREFIX, backupKeys, fieldNames, isRecord, parseFields } from './backupReplay.ts';
+import type { BackupStorage, BoardFields } from './backupReplay.ts';
 import type { BoardMeta, SaveStatus } from './types.ts';
 
-export type BoardFields = {
-  title?: string;
-  data?: unknown;
-  pageCount?: number;
-  itemCount?: number;
-  gridEnabled?: boolean;
-};
-
-export type BackupStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
+export type { BackupStorage, BoardFields };
 
 export type BoardSaveDeps = {
   /** Identifies this browser tab; every tab has its own backups. */
@@ -32,10 +26,7 @@ export type BoardSaveDeps = {
 const SAVE_DELAY_MS = 750;
 // Browsers allow about 64 KiB for beacons.
 const BEACON_LIMIT_BYTES = 60_000;
-const BACKUP_PREFIX = 'wb_offline_backup_';
-// The other fields are the title and the grid.
-const CONTENT_FIELDS: ReadonlySet<keyof BoardFields> = new Set(['data', 'pageCount', 'itemCount']);
-// Records which values of a backup that stays in storage the server has already confirmed.
+// Older versions noted here which parts of a backup the server had confirmed.
 const RESTORED_PREFIX = 'wb_restored_';
 const BACKUP_FAILED = '改动太大，无法在本机备份，请等保存完成再关闭';
 
@@ -45,29 +36,7 @@ type Backup = { savedAt: number; baseUpdatedAt: number; baseContentUpdatedAt: nu
 // Each change of a field gets a higher number, to tell which value a request or backup holds.
 type Field = keyof BoardFields;
 type Versions = Partial<Record<Field, number>>;
-// What identifies a value of a backup, by field.
-type Marks = Partial<Record<Field, string>>;
-type Restored = { fields: BoardFields; versions: Versions; marks: Marks };
 type Request = { fields: BoardFields; versions: Versions; handedOff: boolean };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function fieldNames(fields: BoardFields): Field[] {
-  const all: Field[] = ['title', 'data', 'pageCount', 'itemCount', 'gridEnabled'];
-  return all.filter((name) => fields[name] !== undefined);
-}
-
-function parseFields(value: Record<string, unknown>): BoardFields {
-  const fields: BoardFields = {};
-  if (typeof value.title === 'string') fields.title = value.title;
-  if (value.data !== undefined && value.data !== null) fields.data = value.data;
-  if (typeof value.pageCount === 'number') fields.pageCount = value.pageCount;
-  if (typeof value.itemCount === 'number') fields.itemCount = value.itemCount;
-  if (typeof value.gridEnabled === 'boolean') fields.gridEnabled = value.gridEnabled;
-  return fields;
-}
 
 /** Null when there is no readable backup under this key. */
 function readBackup(storage: BackupStorage, key: string): Backup | null {
@@ -82,39 +51,6 @@ function readBackup(storage: BackupStorage, key: string): Backup | null {
     // Storage is unavailable or the entry is damaged: nothing can be restored from it.
     return null;
   }
-}
-
-/**
- * Content is only written together with a new savedAt, so that identifies it. A title or
- * grid can be written under an older savedAt, so their value is part of the mark.
- */
-function markOf(backup: Backup, name: Field): string {
-  return CONTENT_FIELDS.has(name) ? `${backup.savedAt}` : `${backup.savedAt}:${JSON.stringify(backup.payload[name])}`;
-}
-
-function readMarks(storage: BackupStorage, key: string): Record<string, unknown> {
-  try {
-    const value: unknown = JSON.parse(storage.getItem(`${RESTORED_PREFIX}${key}`) ?? 'null');
-    return isRecord(value) ? value : {};
-  } catch {
-    // Unreadable marks: the backup counts as not restored yet.
-    return {};
-  }
-}
-
-/** The keys of all backups of one board: every tab's, and the one without a tab of older versions. */
-function backupKeys(storage: BackupStorage, boardId: string): string[] {
-  const old = `${BACKUP_PREFIX}${boardId}`;
-  const keys: string[] = [];
-  try {
-    for (let index = 0; index < storage.length; index++) {
-      const key = storage.key(index);
-      if (key !== null && (key === old || key.startsWith(`${old}:`))) keys.push(key);
-    }
-  } catch {
-    // Storage is unavailable, so there are no backups.
-  }
-  return keys;
 }
 
 function removeBackup(storage: BackupStorage, key: string) {
@@ -138,13 +74,11 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   const versions: Versions = {};
   // What this page wrote to the backup. A field left by an earlier page has no number.
   const backedUp: Versions = {};
+  // The entry this page last wrote under backupKey. Anything else there was left by an
+  // earlier load of the tab, or changed by a replay: it waits for a replay of its own.
+  let written: string | null = null;
   let warned = false;
   let discarded = false;
-  const oldKey = `${BACKUP_PREFIX}${boardId}`;
-  // The values restored from backups that are not this tab's, by key, until the server
-  // confirms them.
-  const restored = new Map<string, Restored>();
-
   function covers(sent: Versions, held: Versions, name: Field): boolean {
     const sentVersion = sent[name];
     return sentVersion !== undefined && (held[name] ?? 0) <= sentVersion;
@@ -173,24 +107,44 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     baseContentUpdatedAt = contentUpdatedAt;
   }
 
+  /** False when the entry under backupKey is not this page's, or cannot be read. */
+  function ownsBackup(): boolean {
+    try {
+      return written !== null && deps.storage.getItem(backupKey) === written;
+    } catch (error) {
+      console.warn('The backup cannot be read', error);
+      return false;
+    }
+  }
+
+  /** Moves an entry this page did not write out of the way, unchanged. */
+  function setAsideOthers() {
+    const raw = deps.storage.getItem(backupKey);
+    if (raw === null || raw === written) return;
+    deps.storage.setItem(`${backupKey}:${deps.now()}`, raw);
+    deps.storage.removeItem(backupKey);
+  }
+
   function writeBackup() {
     const payload = unconfirmed();
     if (!payload) return;
-    const old = readBackup(deps.storage, backupKey);
-    // The time is the content's: content that only the old backup has must not start to
-    // look newer than it is because a title or the grid failed to save.
-    const keepsOld = old !== null && old.payload.data !== undefined && payload.data === undefined;
-    const backup: Backup = {
-      savedAt: keepsOld ? old.savedAt : deps.now(),
-      // The title or grid being written now is based on the current record.
-      baseUpdatedAt,
-      baseContentUpdatedAt: keepsOld ? old.baseContentUpdatedAt : baseContentUpdatedAt,
-      payload: { ...old?.payload, ...payload },
-    };
     try {
-      deps.storage.setItem(backupKey, JSON.stringify(backup));
-    } catch {
-      // The old backup stays as it was.
+      setAsideOthers();
+      const old = readBackup(deps.storage, backupKey);
+      // Content that only the old backup has stays based on what it was based on, also when
+      // a title or the grid is added to it.
+      const keepsOld = old !== null && old.payload.data !== undefined && payload.data === undefined;
+      const backup: Backup = {
+        savedAt: keepsOld ? old.savedAt : deps.now(),
+        baseUpdatedAt: keepsOld ? old.baseUpdatedAt : baseUpdatedAt,
+        baseContentUpdatedAt: keepsOld ? old.baseContentUpdatedAt : baseContentUpdatedAt,
+        payload: { ...old?.payload, ...payload },
+      };
+      const entry = JSON.stringify(backup);
+      deps.storage.setItem(backupKey, entry);
+      written = entry;
+    } catch (error) {
+      console.warn('The changes were not backed up', error);
       if (!warned && deps.isVisible()) {
         warned = true;
         deps.notify(BACKUP_FAILED);
@@ -201,40 +155,29 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     for (const name of fieldNames(payload)) backedUp[name] = versions[name];
   }
 
-  /** Removes from this tab's backup what a confirmed request has covered. */
+  /** Removes from this page's backup what a confirmed request has covered. */
   function clearBackup(sent: Versions) {
+    if (!ownsBackup()) return;
     const backup = readBackup(deps.storage, backupKey);
     if (!backup) return;
     const rest: BoardFields = { ...backup.payload };
     for (const name of fieldNames(backup.payload)) {
       if (covers(sent, backedUp, name)) delete rest[name];
     }
+    // Newer content than the content just confirmed is now based on that.
+    const base = sent.data === undefined ? {} : { baseUpdatedAt, baseContentUpdatedAt };
     try {
-      if (fieldNames(rest).length === 0) deps.storage.removeItem(backupKey);
-      else deps.storage.setItem(backupKey, JSON.stringify({ ...backup, payload: rest }));
-    } catch {
-      // The covered content stays; it is older than the server's and will not be restored.
-    }
-  }
-
-  /**
-   * Deals with the restored backups the server now has. The one in the old format is
-   * removed; another tab's is only that tab's to clear, so it is marked instead.
-   */
-  function settleRestored(sent: Versions) {
-    for (const [key, { fields, versions: held, marks }] of restored) {
-      if (!fieldNames(fields).every((name) => covers(sent, held, name))) continue;
-      if (key === oldKey) {
-        removeBackup(deps.storage, key);
+      if (fieldNames(rest).length === 0) {
+        deps.storage.removeItem(backupKey);
+        written = null;
       } else {
-        try {
-          const all = { ...readMarks(deps.storage, key), ...marks };
-          deps.storage.setItem(`${RESTORED_PREFIX}${key}`, JSON.stringify(all));
-        } catch {
-          // Without the mark the backup is judged by its time alone when next opened.
-        }
+        const entry = JSON.stringify({ ...backup, ...base, payload: rest });
+        deps.storage.setItem(backupKey, entry);
+        written = entry;
       }
-      restored.delete(key);
+    } catch (error) {
+      // The covered content stays, and a replay compares it with the server's.
+      console.warn('The backup was not cleared', error);
     }
   }
 
@@ -257,7 +200,6 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         if (discarded) return true;
         rebase(meta);
         clearBackup(request.versions);
-        settleRestored(request.versions);
         deps.onSaved(meta);
       } catch {
         // A handed off request is the browser's job; its fields must not overwrite newer ones.
@@ -304,6 +246,8 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       const body = JSON.stringify(payload);
       const fits = new TextEncoder().encode(body).length <= BEACON_LIMIT_BYTES;
       if (fits && deps.beacon(boardId, body)) {
+        // A backup from a failed save must not fall behind what is being sent.
+        if (ownsBackup()) writeBackup();
         clearTimer();
         pending = null;
         if (inflight) inflight.handedOff = true;
@@ -315,52 +259,9 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     },
     status: (): SaveStatus => status,
     unconfirmed,
-    /**
-     * Takes in the backups that are newer than the server's record, without overriding
-     * newer changes of this page; `flush` sends what was taken in. Returns everything the
-     * record may be missing, which stays true even once it has been confirmed.
-     */
-    recover(record: ServerTimes): BoardFields {
+    /** The record just read: later changes are based on it, unless some are still unsaved. */
+    basedOn(record: ServerTimes): void {
       if (!unconfirmed()) rebase(record);
-      const { updatedAt, contentUpdatedAt = updatedAt } = record;
-      const found = backupKeys(deps.storage, boardId)
-        .map((key) => ({ key, backup: readBackup(deps.storage, key) }))
-        .flatMap(({ key, backup }) => (backup ? [{ key, backup }] : []))
-        .sort((a, b) => a.backup.savedAt - b.backup.savedAt);
-      let fields: BoardFields = {};
-      const taken: { key: string; backup: Backup; eligible: BoardFields }[] = [];
-      for (const { key, backup } of found) {
-        const eligible: BoardFields = { ...backup.payload };
-        const marks = readMarks(deps.storage, key);
-        for (const name of fieldNames(eligible)) {
-          const isContent = CONTENT_FIELDS.has(name);
-          const at = isContent ? contentUpdatedAt : updatedAt;
-          const base = isContent ? backup.baseContentUpdatedAt : backup.baseUpdatedAt;
-          const stale = backup.savedAt <= at && base !== at;
-          if (stale || marks[name] === markOf(backup, name)) delete eligible[name];
-        }
-        if (fieldNames(eligible).length > 0) {
-          fields = { ...fields, ...eligible };
-          if (key !== backupKey) taken.push({ key, backup, eligible });
-        } else if (key === oldKey) {
-          removeBackup(deps.storage, key);
-        }
-      }
-      const held = unconfirmed();
-      const added: BoardFields = { ...fields };
-      for (const name of fieldNames(added)) {
-        if (held?.[name] !== undefined) delete added[name];
-      }
-      if (fieldNames(added).length > 0) add(added);
-      for (const { key, backup, eligible } of taken) {
-        const names = fieldNames(eligible);
-        restored.set(key, {
-          fields: eligible,
-          versions: Object.fromEntries(names.map((name) => [name, versions[name]])),
-          marks: Object.fromEntries(names.map((name) => [name, markOf(backup, name)])),
-        });
-      }
-      return { ...fields, ...held };
     },
     /** The board has been deleted: nothing of it is sent or kept any more. */
     discard(): void {
@@ -380,6 +281,8 @@ export type BoardSave = ReturnType<typeof createBoardSave>;
 
 export function createBoardSaves(deps: BoardSaveDeps) {
   const boards = new Map<string, BoardSave>();
+  // The last open with a replay, by board.
+  const replays = new Map<string, Promise<void>>();
 
   function board(boardId: string): BoardSave {
     let save = boards.get(boardId);
@@ -393,16 +296,42 @@ export function createBoardSaves(deps: BoardSaveDeps) {
   return {
     board,
     /**
-     * Reads a board for the editor: sends what is unsaved, then restores backups. The record
-     * returned includes every change the server may not have had when it was read.
+     * Reads a board for the editor: sends what is unsaved, then has `replay` deal with the
+     * backups, unless changes of this page are still unsaved. The record returned includes
+     * those. One replay of a board runs at a time, so that two opens do not make two copies.
      */
-    async open<T extends ServerTimes>(boardId: string, read: (id: string) => Promise<T>): Promise<T> {
-      const save = board(boardId);
-      await save.flush();
-      const record = await read(boardId);
-      const restored = save.recover(record);
-      await save.flush();
-      return { ...record, ...restored, ...save.unconfirmed() };
+    open<T extends ServerTimes>(
+      boardId: string,
+      read: (id: string) => Promise<T>,
+      replay?: (record: T) => Promise<T>
+    ): Promise<T> {
+      const load = async (): Promise<T> => {
+        const save = board(boardId);
+        await save.flush();
+        let record = await read(boardId);
+        if (replay && !save.unconfirmed()) {
+          try {
+            record = await replay(record);
+          } catch (error) {
+            console.warn('The backups were not replayed', error);
+          }
+        }
+        save.basedOn(record);
+        // What the record may be missing stays shown, even once a retry has confirmed it.
+        const held = save.unconfirmed();
+        await save.flush();
+        return { ...record, ...held, ...save.unconfirmed() };
+      };
+      if (!replay) return load();
+      const turn = (replays.get(boardId) ?? Promise.resolve()).then(load);
+      replays.set(
+        boardId,
+        turn.then(
+          () => {},
+          () => {} // the caller gets the failure through `turn`
+        )
+      );
+      return turn;
     },
     discard(boardId: string): void {
       board(boardId).discard();
