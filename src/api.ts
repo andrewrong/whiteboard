@@ -150,23 +150,24 @@ export async function uploadDataUrlAsset(dataUrl: string): Promise<string | null
 
 // ================= Excalidraw Shared Library APIs =================
 
+// Throws unless the server's list was really read: an empty list means an empty library.
 export async function fetchExcalidrawLibrary(): Promise<any[]> {
-  try {
-    const res = await fetch('/api/library', { cache: 'no-store' });
-    if (!res.ok) return [];
-    const json = await res.json();
-    return Array.isArray(json.libraryItems) ? json.libraryItems : [];
-  } catch {
-    return [];
+  const res = await fetch('/api/library', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`Failed to load library (HTTP ${res.status})`);
+  const json: unknown = await res.json();
+  if (typeof json !== 'object' || json === null || !('libraryItems' in json) || !Array.isArray(json.libraryItems)) {
+    throw new Error('Failed to load library (unexpected response)');
   }
+  return json.libraryItems;
 }
 
 export async function saveExcalidrawLibrary(libraryItems: readonly any[]): Promise<void> {
-  await fetch('/api/library', {
+  const res = await fetch('/api/library', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ libraryItems }),
   });
+  if (!res.ok) throw new Error(`Failed to save library (HTTP ${res.status})`);
 }
 
 export async function importExcalidrawLibraryUrl(url: string): Promise<{
