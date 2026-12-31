@@ -759,6 +759,8 @@ if (fs.existsSync(distDir)) {
       },
     })
   );
+  // A missing build file must not get the home page: the browser would run it as a script.
+  app.get(['/assets/*', '/excalidraw-assets/*', '/tldraw-assets/*'], (_req, res) => res.sendStatus(404));
   app.get('*', (_req, res) => {
     res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(path.join(distDir, 'index.html'));
