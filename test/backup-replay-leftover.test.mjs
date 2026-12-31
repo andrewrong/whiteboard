@@ -23,7 +23,7 @@ test('a failed save does not write over a backup left by an earlier load of the 
   await failSave(world, saves, { data: { n: 2 } });
 
   assert.ok(backups(storage).includes(leftover));
-  assert.deepEqual(backup('b1'), { savedAt: 1000, baseUpdatedAt: 100, baseContentUpdatedAt: 100, payload: { data: { n: 2 } } });
+  assert.deepEqual(backup('b1'), { savedAt: 1000, baseUpdatedAt: 100, baseContentUpdatedAt: 100, payload: { data: { n: 2 } }, save: world.sends[0].save });
 });
 
 test('content backed up after this page’s own save of older content is based on that save', async () => {

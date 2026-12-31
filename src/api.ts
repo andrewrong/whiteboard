@@ -1,4 +1,4 @@
-import type { BackupStorage, BoardFields } from './boardSave';
+import type { BackupStorage, SavePayload } from './boardSave';
 import type { BoardMeta, BoardRecord, BoardType } from './types';
 
 export async function fetchBoards(): Promise<BoardMeta[]> {
@@ -25,11 +25,13 @@ export async function fetchBoard(id: string): Promise<BoardRecord> {
   return res.json();
 }
 
-export async function updateBoard(id: string, payload: BoardFields): Promise<BoardMeta> {
+/** `keepalive` lets the request outlive the page; browsers limit its body to about 64 KiB. */
+export async function updateBoard(id: string, payload: SavePayload, options?: { keepalive: boolean }): Promise<BoardMeta> {
   const res = await fetch(`/api/boards/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    keepalive: options?.keepalive,
   });
   // Replaying a backup tells a missing board from other failures by the status.
   if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
