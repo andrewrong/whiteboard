@@ -50,8 +50,44 @@ async function writeJsonAtomic(targetPath, obj) {
   await fsp.rename(tmpPath, targetPath);
 }
 
+// Tasks with the same key run one at a time in the order they were queued; different keys
+// do not wait for each other. A failed task does not stop the ones behind it.
+const queues = new Map();
+
+function enqueue(key, task) {
+  const result = (queues.get(key) ?? Promise.resolve()).then(task);
+  const tail = result
+    .catch(() => {}) // the caller gets the failure through `result`
+    .then(() => {
+      if (queues.get(key) === tail) queues.delete(key);
+    });
+  queues.set(key, tail);
+  return result;
+}
+
+// Every write to an existing board goes through its queue.
+function withBoardQueue(id, task) {
+  return enqueue(`board:${id}`, task);
+}
+
+// Every write to the library goes through this queue. Nothing in it may wait for the network.
+function withLibraryQueue(task) {
+  return enqueue('library', task);
+}
+
 function sanitizeId(raw) {
   return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
+// HTTP routes refuse a bad id instead of rewriting it, which could name another board.
+function isValidId(raw) {
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(raw);
+}
+
+// A save may leave `data` out; if it sends it, anything but an object would wipe the content.
+function hasInvalidData(payload) {
+  const { data } = payload;
+  return data !== undefined && (data === null || typeof data !== 'object' || Array.isArray(data));
 }
 
 function assetIdOf(buf) {
@@ -196,7 +232,16 @@ async function writeLibrary(previous, libraryItems) {
   await writeJsonAtomic(libraryFilePath, { type: 'excalidrawlib', version: 2, libraryItems });
 }
 
-async function mergeAndSaveLibrary(newItems) {
+// Replaces the whole library.
+function replaceLibrary(libraryItems) {
+  return withLibraryQueue(async () => writeLibrary(await readLibraryFile(), libraryItems));
+}
+
+function mergeAndSaveLibrary(newItems) {
+  return withLibraryQueue(() => applyLibraryMerge(newItems));
+}
+
+async function applyLibraryMerge(newItems) {
   const previous = await readLibraryFile();
   const byId = new Map();
   for (const item of previous.items) {
@@ -299,7 +344,7 @@ app.put('/api/library', async (req, res) => {
     if (requested.length > 0 && normalized.length === 0) {
       return res.status(400).json({ error: 'No valid Excalidraw library items found' });
     }
-    await writeLibrary(await readLibraryFile(), normalized);
+    await replaceLibrary(normalized);
     broadcastAll({ type: 'library-updated', count: normalized.length });
     res.json({ ok: true, libraryItems: normalized });
   } catch (err) {
@@ -435,8 +480,8 @@ app.post('/api/boards', async (req, res) => {
 });
 
 app.get('/api/boards/:id', async (req, res) => {
-  const id = sanitizeId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  const id = req.params.id;
+  if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   const filePath = path.join(boardsDir, `${id}.json`);
   try {
     const raw = await fsp.readFile(filePath, 'utf8');
@@ -448,7 +493,11 @@ app.get('/api/boards/:id', async (req, res) => {
   }
 });
 
-async function saveBoardUpdate(id, payload) {
+function saveBoardUpdate(id, payload) {
+  return withBoardQueue(id, () => applyBoardUpdate(id, payload));
+}
+
+async function applyBoardUpdate(id, payload) {
   const filePath = path.join(boardsDir, `${id}.json`);
   const raw = await fsp.readFile(filePath, 'utf8');
   const existing = JSON.parse(raw);
@@ -489,8 +538,9 @@ async function saveBoardUpdate(id, payload) {
 }
 
 app.put('/api/boards/:id', async (req, res) => {
-  const id = sanitizeId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  const id = req.params.id;
+  if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
+  if (hasInvalidData(req.body || {})) return res.status(400).json({ error: 'data must be an object' });
   try {
     const meta = await saveBoardUpdate(id, req.body || {});
     res.json({ ok: true, board: meta });
@@ -504,10 +554,11 @@ app.post(
   '/api/boards/:id/beacon',
   express.text({ type: '*/*', limit: '50mb' }),
   async (req, res) => {
-    const id = sanitizeId(req.params.id);
-    if (!id) return res.status(400).end();
+    const id = req.params.id;
+    if (!isValidId(id)) return res.status(400).end();
     try {
       const payload = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+      if (hasInvalidData(payload || {})) return res.status(400).end();
       await saveBoardUpdate(id, payload || {});
       res.status(204).end();
     } catch {
@@ -517,8 +568,8 @@ app.post(
 );
 
 app.post('/api/boards/:id/duplicate', async (req, res) => {
-  const id = sanitizeId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
+  const id = req.params.id;
+  if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   try {
     const raw = await fsp.readFile(path.join(boardsDir, `${id}.json`), 'utf8');
     const source = JSON.parse(raw);
@@ -541,21 +592,30 @@ app.post('/api/boards/:id/duplicate', async (req, res) => {
   }
 });
 
-app.delete('/api/boards/:id', async (req, res) => {
-  const id = sanitizeId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid board ID' });
-  boardsIndex.delete(id);
-  lastViewportByBoard.delete(id);
+// The board leaves the list only once its file is gone.
+async function deleteBoard(id) {
   try {
     await fsp.unlink(path.join(boardsDir, `${id}.json`));
   } catch (err) {
-    if (err.code !== 'ENOENT') return res.status(500).json({ error: err.message });
+    if (err.code !== 'ENOENT') throw err;
   }
+  boardsIndex.delete(id);
+  lastViewportByBoard.delete(id);
   if (activeStageBoardId === id) {
     const next = Array.from(boardsIndex.values()).sort((a, b) => b.updatedAt - a.updatedAt)[0];
     setActiveStage(next ? next.id : null);
   }
-  res.json({ ok: true });
+}
+
+app.delete('/api/boards/:id', async (req, res) => {
+  const id = req.params.id;
+  if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
+  try {
+    await withBoardQueue(id, () => deleteBoard(id));
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post(
@@ -660,8 +720,8 @@ app.post(
 );
 
 app.get('/api/assets/:id', async (req, res) => {
-  const id = sanitizeId(req.params.id);
-  if (!id) return res.status(400).end();
+  const id = req.params.id;
+  if (!isValidId(id)) return res.status(400).end();
   const assetPath = path.join(assetsDir, id);
   const metaPath = path.join(assetsMetaDir, `${id}.json`);
   try {
