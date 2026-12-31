@@ -93,6 +93,28 @@ function hasInvalidData(payload) {
   return data !== undefined && (data === null || typeof data !== 'object' || Array.isArray(data));
 }
 
+// `save` numbers a request within its source; a request may leave it out.
+function hasInvalidSave(payload) {
+  const { save } = payload;
+  if (save === undefined) return false;
+  return !(typeof save?.session === 'string' && isValidId(save.session) && Number.isSafeInteger(save.seq) && save.seq > 0);
+}
+
+// A repeated or late request: its source has already saved this number or a later one.
+function isStaleSave(recentSaves, save) {
+  return !!save && recentSaves.some((entry) => entry.session === save.session && entry.seq >= save.seq);
+}
+
+const maxSaveSources = 20;
+
+// `recentSaves` in a board file holds the highest save number of each source, as a list so
+// that any session name works and the order of use is kept (least recently used first).
+function recordSave(recentSaves, { session, seq }) {
+  const previous = recentSaves.find((entry) => entry.session === session);
+  const others = recentSaves.filter((entry) => entry !== previous);
+  return [...others, { session, seq: Math.max(seq, previous?.seq ?? 0) }].slice(-maxSaveSources);
+}
+
 function assetIdOf(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
 }
@@ -509,6 +531,8 @@ async function applyBoardUpdate(id, payload) {
   // because the title or the grid was saved.
   const updated = { ...existing, contentUpdatedAt: existing.contentUpdatedAt ?? existing.updatedAt };
   let touchedContent = false;
+  const recentSaves = existing.recentSaves ?? [];
+  const stale = isStaleSave(recentSaves, payload.save);
 
   if (typeof payload.title === 'string') {
     const trimmed = payload.title.trim().slice(0, 80);
@@ -517,10 +541,10 @@ async function applyBoardUpdate(id, payload) {
       touchedContent = true;
     }
   }
-  if (typeof payload.pageCount === 'number') {
+  if (!stale && typeof payload.pageCount === 'number') {
     updated.pageCount = payload.pageCount;
   }
-  if (typeof payload.itemCount === 'number') {
+  if (!stale && typeof payload.itemCount === 'number') {
     updated.itemCount = payload.itemCount;
   }
   if (typeof payload.gridEnabled === 'boolean') {
@@ -528,13 +552,16 @@ async function applyBoardUpdate(id, payload) {
     touchedContent = true;
     broadcastToBoard(id, { type: 'board-meta', boardId: id, gridEnabled: payload.gridEnabled, title: updated.title });
   }
-  if (payload.data !== undefined) {
+  const writesData = !stale && payload.data !== undefined;
+  if (writesData) {
     updated.data = payload.data;
     touchedContent = true;
   }
+  // A stale save still counts as a use of its source.
+  if (payload.data !== undefined && payload.save) updated.recentSaves = recordSave(recentSaves, payload.save);
   if (touchedContent && !payload.preserveTimestamp) {
     updated.updatedAt = Date.now();
-    if (payload.data !== undefined) updated.contentUpdatedAt = updated.updatedAt;
+    if (writesData) updated.contentUpdatedAt = updated.updatedAt;
   }
 
   await writeJsonAtomic(filePath, updated);
@@ -547,6 +574,7 @@ app.put('/api/boards/:id', async (req, res) => {
   const id = req.params.id;
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   if (hasInvalidData(req.body || {})) return res.status(400).json({ error: 'data must be an object' });
+  if (hasInvalidSave(req.body || {})) return res.status(400).json({ error: 'Invalid save number' });
   try {
     const meta = await saveBoardUpdate(id, req.body || {});
     res.json({ ok: true, board: meta });
@@ -564,7 +592,7 @@ app.post(
     if (!isValidId(id)) return res.status(400).end();
     try {
       const payload = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-      if (hasInvalidData(payload || {})) return res.status(400).end();
+      if (hasInvalidData(payload || {}) || hasInvalidSave(payload || {})) return res.status(400).end();
       await saveBoardUpdate(id, payload || {});
       res.status(204).end();
     } catch {
@@ -578,7 +606,8 @@ app.post('/api/boards/:id/duplicate', async (req, res) => {
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   try {
     const raw = await fsp.readFile(path.join(boardsDir, `${id}.json`), 'utf8');
-    const source = JSON.parse(raw);
+    // The copy has received no saves of its own.
+    const { recentSaves: _, ...source } = JSON.parse(raw);
     const now = Date.now();
     const newId = `b_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const copy = {
