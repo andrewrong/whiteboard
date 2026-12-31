@@ -767,9 +767,14 @@ const pingTimer = setInterval(() => {
     ws.ping();
   }
 }, 25000);
+pingTimer.unref();
 
 wss.on('close', () => clearInterval(pingTimer));
 
-server.listen(port, '0.0.0.0', () => {
-  console.log(`[whiteboard] HTTP + WS listening on http://0.0.0.0:${port} (data: ${dataDir})`);
-});
+if (import.meta.main) {
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`[whiteboard] HTTP + WS listening on http://0.0.0.0:${port} (data: ${dataDir})`);
+  });
+}
+
+export { app, saveBoardUpdate, writeJsonAtomic, mergeAndSaveLibrary, sanitizeId };
