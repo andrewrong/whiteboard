@@ -1,6 +1,5 @@
+import type { BackupStorage, BoardFields } from './boardSave';
 import type { BoardMeta, BoardRecord, BoardType } from './types';
-
-const OFFLINE_PREFIX = 'wb_offline_backup_';
 
 export async function fetchBoards(): Promise<BoardMeta[]> {
   const res = await fetch('/api/boards', { cache: 'no-store' });
@@ -23,83 +22,40 @@ export async function createBoard(type: BoardType, title?: string): Promise<Boar
 export async function fetchBoard(id: string): Promise<BoardRecord> {
   const res = await fetch(`/api/boards/${encodeURIComponent(id)}`, { cache: 'no-store' });
   if (!res.ok) throw new Error(res.status === 404 ? 'Board not found' : 'Failed to load board');
-  const serverRecord: BoardRecord = await res.json();
+  return res.json();
+}
 
+export async function updateBoard(id: string, payload: BoardFields): Promise<BoardMeta> {
+  const res = await fetch(`/api/boards/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  // Replaying a backup tells a missing board from other failures by the status.
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  const json = await res.json();
+  return json.board;
+}
+
+/** True when the browser has taken the body over; it does not say that the server has it. */
+export function beaconBoard(id: string, body: string): boolean {
   try {
-    const rawBackup = localStorage.getItem(`${OFFLINE_PREFIX}${id}`);
-    if (rawBackup) {
-      const backup = JSON.parse(rawBackup);
-      if (backup && backup.savedAt > (serverRecord.updatedAt || 0) && backup.payload) {
-        await updateBoard(id, backup.payload);
-        localStorage.removeItem(`${OFFLINE_PREFIX}${id}`);
-        return {
-          ...serverRecord,
-          ...backup.payload,
-          updatedAt: Date.now(),
-        };
-      }
-      localStorage.removeItem(`${OFFLINE_PREFIX}${id}`);
-    }
+    return navigator.sendBeacon(`/api/boards/${encodeURIComponent(id)}/beacon`, body);
   } catch {
-    // Ignore storage errors
-  }
-
-  return serverRecord;
-}
-
-export interface BoardUpdatePayload {
-  title?: string;
-  data?: any;
-  pageCount?: number;
-  itemCount?: number;
-  gridEnabled?: boolean;
-}
-
-export async function updateBoard(id: string, payload: BoardUpdatePayload): Promise<BoardMeta> {
-  try {
-    const res = await fetch(`/api/boards/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    try {
-      localStorage.removeItem(`${OFFLINE_PREFIX}${id}`);
-    } catch {
-      // ignore
-    }
-    const json = await res.json();
-    return json.board;
-  } catch (err) {
-    try {
-      localStorage.setItem(
-        `${OFFLINE_PREFIX}${id}`,
-        JSON.stringify({ savedAt: Date.now(), payload })
-      );
-    } catch {
-      // ignore
-    }
-    throw err;
+    return false;
   }
 }
 
-export function flushBoardBeacon(id: string, payload: BoardUpdatePayload): void {
-  try {
-    const body = JSON.stringify(payload);
-    if (navigator.sendBeacon && body.length < 600_000) {
-      const ok = navigator.sendBeacon(`/api/boards/${encodeURIComponent(id)}/beacon`, body);
-      if (ok) return;
-    }
-    fetch(`/api/boards/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      keepalive: true,
-    }).catch(() => {});
-  } catch {
-    // ignore
-  }
-}
+// Reads localStorage only when used: where it is blocked, merely naming it throws.
+export const backupStorage: BackupStorage = {
+  get length() {
+    return window.localStorage.length;
+  },
+  key: (index) => window.localStorage.key(index),
+  getItem: (key) => window.localStorage.getItem(key),
+  setItem: (key, value) => window.localStorage.setItem(key, value),
+  removeItem: (key) => window.localStorage.removeItem(key),
+};
 
 export async function duplicateBoard(id: string): Promise<BoardMeta> {
   const res = await fetch(`/api/boards/${encodeURIComponent(id)}/duplicate`, {
@@ -115,11 +71,6 @@ export async function deleteBoard(id: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) throw new Error('Failed to delete board');
-  try {
-    localStorage.removeItem(`${OFFLINE_PREFIX}${id}`);
-  } catch {
-    // ignore
-  }
 }
 
 export async function uploadDataUrlAsset(dataUrl: string): Promise<string | null> {

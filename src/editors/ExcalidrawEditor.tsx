@@ -22,7 +22,6 @@ interface ExcalidrawEditorProps {
   onToast?: (msg: string) => void;
   onAutoActivatePen: () => void;
   onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number) => void;
-  registerFlushGetter: (getter: () => { data: any; pageCount: number; itemCount: number } | null) => void;
   registerPdfInserter?: (fn: ((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null) => void;
 }
 
@@ -48,12 +47,10 @@ export default function ExcalidrawEditor({
   onToast,
   onAutoActivatePen,
   onChangeSnapshot,
-  registerFlushGetter,
   registerPdfInserter,
 }: ExcalidrawEditorProps) {
   const apiRef = useRef<any>(null);
   const [apiReady, setApiReady] = useState(false);
-  const latestPayloadRef = useRef<{ data: any; pageCount: number; itemCount: number } | null>(null);
   const lastFingerprintRef = useRef<string>('');
   const mountedReadyRef = useRef(false);
   const applyingRemoteRef = useRef(false);
@@ -71,11 +68,6 @@ export default function ExcalidrawEditor({
     }, 250);
     return () => clearTimeout(t);
   }, [boardId]);
-
-  useEffect(() => {
-    registerFlushGetter(() => (isTvViewer ? null : latestPayloadRef.current));
-    return () => registerFlushGetter(() => null);
-  }, [registerFlushGetter, isTvViewer]);
 
   // Register PDF page importer for Excalidraw: stacks locked pages cleanly & fits viewport
   useEffect(() => {
@@ -417,13 +409,6 @@ export default function ExcalidrawEditor({
         },
         files: compactFiles,
       };
-
-      const payload = {
-        data: snapshot,
-        pageCount: 1,
-        itemCount: visibleElements.length,
-      };
-      latestPayloadRef.current = payload;
       onChangeSnapshot(snapshot, 1, visibleElements.length);
     },
     [boardId, isTvViewer, onChangeSnapshot]

@@ -6,6 +6,8 @@ export interface BoardMeta {
   type: BoardType;
   createdAt: number;
   updatedAt: number;
+  /** When `data` last changed; a save of only the title or the grid leaves it. */
+  contentUpdatedAt?: number;
   pageCount: number;
   itemCount: number;
   gridEnabled: boolean;

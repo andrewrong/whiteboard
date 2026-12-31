@@ -14,7 +14,6 @@ interface TldrawEditorProps {
   gridEnabled: boolean;
   onAutoActivatePen: () => void;
   onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number) => void;
-  registerFlushGetter: (getter: () => { data: any; pageCount: number; itemCount: number } | null) => void;
   registerPdfInserter?: (fn: ((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null) => void;
 }
 
@@ -26,7 +25,6 @@ export default function TldrawEditor({
   gridEnabled,
   onAutoActivatePen,
   onChangeSnapshot,
-  registerFlushGetter,
   registerPdfInserter,
 }: TldrawEditorProps) {
   const editorRef = useRef<Editor | null>(null);
@@ -45,11 +43,6 @@ export default function TldrawEditor({
     const itemCount = records.filter((r) => r.typeName === 'shape').length || 0;
     return { data: snapshot, pageCount, itemCount };
   }, [isTvViewer]);
-
-  useEffect(() => {
-    registerFlushGetter(extractCurrentPayload);
-    return () => registerFlushGetter(() => null);
-  }, [extractCurrentPayload, registerFlushGetter]);
 
   // Register PDF page importer for Handwriting (tldraw): auto-locks background images & supports multi-page!
   useEffect(() => {
