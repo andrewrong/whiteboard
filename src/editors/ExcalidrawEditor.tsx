@@ -6,6 +6,7 @@ import {
   saveExcalidrawLibrary,
   type RenderedPdfPage,
 } from '../api';
+import { createLibrarySync } from '../librarySync';
 import { realtime } from '../realtime';
 import { LaserOverlay } from '../components/LaserOverlay';
 import { LibraryModal } from '../components/LibraryModal';
@@ -56,10 +57,12 @@ export default function ExcalidrawEditor({
   const lastFingerprintRef = useRef<string>('');
   const mountedReadyRef = useRef(false);
   const applyingRemoteRef = useRef(false);
-  const hydratingLibraryRef = useRef(false);
   const lastSyncSentAtRef = useRef(0);
   const lastLaserSentAtRef = useRef(0);
-  const libSaveTimerRef = useRef<number | null>(null);
+  const librarySyncRef = useRef<ReturnType<typeof createLibrarySync<any>> | null>(null);
+  // Read through a ref so that a new callback does not restart the library sync.
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   useEffect(() => {
     mountedReadyRef.current = false;
@@ -180,59 +183,51 @@ export default function ExcalidrawEditor({
 
   // Load saved library items + handle #addLibrary=... redirects
   useEffect(() => {
-    if (!apiReady || !apiRef.current || isTvViewer) return;
+    const api = apiRef.current;
+    if (!apiReady || !api || isTvViewer) return;
     let cancelled = false;
+    const sync = createLibrarySync<any>({
+      fetchItems: fetchExcalidrawLibrary,
+      saveItems: saveExcalidrawLibrary,
+      applyItems: async (update, { openMenu }) => {
+        await api.updateLibrary({ libraryItems: update, merge: false, openLibraryMenu: openMenu });
+      },
+      notify: (message) => onToastRef.current?.(message),
+    });
+    librarySyncRef.current = sync;
 
-    const loadAndCheckHash = async () => {
-      hydratingLibraryRef.current = true;
+    const importFromHash = async () => {
+      const hash = window.location.hash || '';
+      if (!hash.includes('addLibrary=')) return;
+      const params = new URLSearchParams(hash.replace(/^#/, ''));
+      const libUrl = params.get('addLibrary');
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      if (!libUrl) return;
       try {
-        const savedItems = await fetchExcalidrawLibrary();
-        if (!cancelled && apiRef.current && savedItems.length > 0) {
-          await apiRef.current.updateLibrary({
-            libraryItems: savedItems,
-            merge: false,
-          });
-        }
-
-        const hash = window.location.hash || '';
-        if (hash.includes('addLibrary=')) {
-          const params = new URLSearchParams(hash.replace(/^#/, ''));
-          const libUrl = params.get('addLibrary');
-          window.history.replaceState(null, '', window.location.pathname + window.location.search);
-          if (libUrl) {
-            const res = await importExcalidrawLibraryUrl(libUrl);
-            if (!cancelled && apiRef.current) {
-              await apiRef.current.updateLibrary({
-                libraryItems: res.libraryItems,
-                merge: false,
-                openLibraryMenu: true,
-              });
-              onToast?.(`Installed ${res.importedCount} library items`);
-            }
-          }
-        }
-      } catch (err: any) {
-        onToast?.(err?.message || 'Failed to import library');
-      } finally {
-        setTimeout(() => {
-          hydratingLibraryRef.current = false;
-        }, 200);
+        const res = await importExcalidrawLibraryUrl(libUrl);
+        if (cancelled) return;
+        await sync.replace(res.libraryItems, { openMenu: true });
+        onToastRef.current?.(`Installed ${res.importedCount} library items`);
+      } catch (err: unknown) {
+        onToastRef.current?.((err instanceof Error && err.message) || 'Failed to import library');
       }
     };
 
-    loadAndCheckHash();
+    // refresh() never rejects, so a failed load does not skip the import.
+    void sync.refresh().then(importFromHash);
 
     const onHashChange = () => {
       if ((window.location.hash || '').includes('addLibrary=')) {
-        loadAndCheckHash();
+        void sync.refresh().then(importFromHash);
       }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => {
       cancelled = true;
+      sync.dispose();
       window.removeEventListener('hashchange', onHashChange);
     };
-  }, [apiReady, boardId, isTvViewer, onToast]);
+  }, [apiReady, boardId, isTvViewer]);
 
   useEffect(() => {
     if (apiRef.current) {
@@ -252,16 +247,7 @@ export default function ExcalidrawEditor({
       if (!api) return;
 
       if (msg.type === 'library-updated' && !isTvViewer) {
-        fetchExcalidrawLibrary().then((items) => {
-          if (apiRef.current) {
-            hydratingLibraryRef.current = true;
-            apiRef.current.updateLibrary({ libraryItems: items, merge: false }).finally(() => {
-              setTimeout(() => {
-                hydratingLibraryRef.current = false;
-              }, 150);
-            });
-          }
-        });
+        void librarySyncRef.current?.refresh();
         return;
       }
 
@@ -375,13 +361,7 @@ export default function ExcalidrawEditor({
 
   const handleLibraryChange = useCallback(
     (items: readonly any[]) => {
-      if (isTvViewer || hydratingLibraryRef.current) return;
-      if (libSaveTimerRef.current) {
-        window.clearTimeout(libSaveTimerRef.current);
-      }
-      libSaveTimerRef.current = window.setTimeout(() => {
-        saveExcalidrawLibrary(items).catch(() => {});
-      }, 400);
+      if (!isTvViewer) librarySyncRef.current?.onChange(items);
     },
     [isTvViewer]
   );
@@ -476,20 +456,7 @@ export default function ExcalidrawEditor({
           open={libraryModalOpen}
           onClose={() => onCloseLibraryModal?.()}
           onImported={(libraryItems, message) => {
-            if (apiRef.current) {
-              hydratingLibraryRef.current = true;
-              apiRef.current
-                .updateLibrary({
-                  libraryItems,
-                  merge: false,
-                  openLibraryMenu: true,
-                })
-                .finally(() => {
-                  setTimeout(() => {
-                    hydratingLibraryRef.current = false;
-                  }, 200);
-                });
-            }
+            void librarySyncRef.current?.replace(libraryItems, { openMenu: true });
             onToast?.(message);
           }}
         />

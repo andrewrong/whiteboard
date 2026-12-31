@@ -104,10 +104,12 @@ async function saveAsset(buf, contentType) {
 
 // An item is saved only if every element that is not deleted passes; a partial item
 // could replace a good one with the same id. Any non-empty type is accepted.
+function isValidElement(el) {
+  return !!el && typeof el === 'object' && !Array.isArray(el) && typeof el.type === 'string' && el.type !== '';
+}
+
 function hasOnlyValidElements(elements) {
-  return elements.every(
-    (el) => el?.isDeleted || (!!el && typeof el === 'object' && !Array.isArray(el) && typeof el.type === 'string' && el.type !== '')
-  );
+  return elements.every((el) => el?.isDeleted || isValidElement(el));
 }
 
 // A bare element list (v1, and early v2) becomes a published item without its deleted elements.
@@ -130,7 +132,7 @@ function normalizeLibraryItems(rawJson) {
       if (Array.isArray(item)) {
         const fromGroup = itemFromGroup(item, now);
         if (fromGroup) out.push(fromGroup);
-      } else if (item && Array.isArray(item.elements) && item.elements.length > 0 && hasOnlyValidElements(item.elements)) {
+      } else if (item && Array.isArray(item.elements) && hasOnlyValidElements(item.elements) && item.elements.some((el) => !el.isDeleted)) {
         const id =
           item.id ||
           'lib_' + crypto.createHash('sha1').update(JSON.stringify(item.elements.map((e) => e.id))).digest('hex').slice(0, 16);
@@ -166,15 +168,15 @@ async function readLibraryFile() {
   return { items: [], corrupt: raw };
 }
 
+// The library as clients see it: invalid elements, and items left without any, are not
+// served. The file keeps them. Throws when the file cannot be read.
 async function readSavedLibrary() {
-  try {
-    const { items, corrupt } = await readLibraryFile();
-    if (corrupt) console.error('[library] saved library is corrupt; showing an empty one');
-    return items;
-  } catch (err) {
-    console.error('[library] read failed:', err.code || err.name);
-    return [];
-  }
+  const { items, corrupt } = await readLibraryFile();
+  if (corrupt) console.error('[library] saved library is corrupt; showing an empty one');
+  return items.flatMap((item) => {
+    const elements = Array.isArray(item?.elements) ? item.elements.filter(isValidElement) : [];
+    return elements.length > 0 ? [{ ...item, elements }] : [];
+  });
 }
 
 async function backupCorruptLibrary(bytes) {
@@ -276,9 +278,14 @@ app.get('/api/health', (_req, res) => {
 // ================= Excalidraw Shared Library Endpoints =================
 
 app.get('/api/library', async (_req, res) => {
-  const libraryItems = await readSavedLibrary();
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ libraryItems });
+  try {
+    res.json({ libraryItems: await readSavedLibrary() });
+  } catch (err) {
+    console.error('[library] read failed:', err.code || err.name);
+    // The error message holds the server path, so it is not sent.
+    res.status(500).json({ error: 'Failed to read library' });
+  }
 });
 
 app.put('/api/library', async (req, res) => {
