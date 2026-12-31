@@ -68,8 +68,8 @@ test('a board keeps the 20 most recently used sources, whatever their names', as
     assert.equal((await put(id, { data: { session }, save: { session, seq: 2 } })).status, 200);
   }
   // Using the oldest source again, even with a late save, keeps it; the next oldest goes.
-  await put(id, { data: {}, save: { session: 'constructor', seq: 1 } });
-  await put(id, { data: {}, save: { session: 'newcomer', seq: 1 } });
+  await put(id, { data: { late: true }, save: { session: 'constructor', seq: 1 } });
+  await put(id, { data: { late: true }, save: { session: 'newcomer', seq: 1 } });
 
   const { recentSaves } = await stored(id);
   assert.deepEqual(

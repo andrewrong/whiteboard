@@ -116,7 +116,7 @@ function readEntry(storage: BackupStorage, key: string): Entry | null {
 }
 
 /** Equality of parsed JSON; the order of keys does not matter. */
-function sameJson(a: unknown, b: unknown): boolean {
+export function sameJson(a: unknown, b: unknown): boolean {
   if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i]));
   if (!isRecord(a)) return a === b;
   if (!isRecord(b)) return false;

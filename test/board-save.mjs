@@ -24,7 +24,7 @@ export function fakeStorage() {
   };
 }
 
-export function setup({ tabId = 'tab-a', storage = fakeStorage() } = {}) {
+export function setup({ tabId = 'tab-a', storage = fakeStorage(), ...extra } = {}) {
   const world = {
     storage,
     time: 1000,
@@ -75,6 +75,7 @@ export function setup({ tabId = 'tab-a', storage = fakeStorage() } = {}) {
     notify: (message) => world.notices.push(message),
     onStatus: (boardId, status) => world.statuses.push(status),
     onSaved: (meta) => world.saved.push(meta),
+    ...extra,
   });
   // Fires the debounce timers.
   const tick = async () => {

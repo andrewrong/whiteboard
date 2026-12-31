@@ -5,6 +5,7 @@ import {
   importExcalidrawLibraryUrl,
   type LibraryCatalogEntry,
 } from '../api';
+import { flushLibrary } from '../librarySync';
 import { SearchIcon } from '../icons';
 
 interface LibraryModalProps {
@@ -53,6 +54,7 @@ export function LibraryModal({ open, onClose, onImported }: LibraryModalProps) {
     setBusyId(idKey);
     setStatusMsg(null);
     try {
+      await flushLibrary();
       const res = await importExcalidrawLibraryUrl(url);
       const msg = `Installed "${label}" (${res.importedCount} shapes)`;
       setStatusMsg({ kind: 'ok', text: msg });
@@ -72,6 +74,8 @@ export function LibraryModal({ open, onClose, onImported }: LibraryModalProps) {
     try {
       let latestItems: any[] = [];
       let totalImported = 0;
+      // Once, before the first file: the editor does not have the earlier files' items until the end.
+      await flushLibrary();
       for (const file of Array.from(files)) {
         const text = await file.text();
         const parsed = JSON.parse(text);

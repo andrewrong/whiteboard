@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Excalidraw } from '@excalidraw/excalidraw';
 import {
   fetchExcalidrawLibrary,
@@ -7,6 +7,9 @@ import {
   type RenderedPdfPage,
 } from '../api';
 import { createLibrarySync } from '../librarySync';
+import { createPointerIdle } from '../pointerIdle';
+import type { RegisterContent } from '../reconnectSync';
+import { compactScene, createSceneBroadcast, sceneFingerprint, type Scene } from '../sceneBroadcast';
 import { realtime } from '../realtime';
 import { LaserOverlay } from '../components/LaserOverlay';
 import { LibraryModal } from '../components/LibraryModal';
@@ -23,6 +26,32 @@ interface ExcalidrawEditorProps {
   onAutoActivatePen: () => void;
   onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number) => void;
   registerPdfInserter?: (fn: ((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null) => void;
+  registerContent: RegisterContent;
+}
+
+const DEFAULT_BACKGROUND = '#FFFFFF';
+
+/** The scene of saved content. */
+function sceneOfData(data: any): Scene<any, any> {
+  return compactScene<any, any>(
+    Array.isArray(data?.elements) ? data.elements : [],
+    data?.files,
+    data?.appState?.viewBackgroundColor || DEFAULT_BACKGROUND
+  );
+}
+
+function readScene(api: any): Scene<any, any> {
+  return compactScene<any, any>(
+    api.getSceneElements(),
+    api.getFiles(),
+    api.getAppState().viewBackgroundColor || DEFAULT_BACKGROUND
+  );
+}
+
+/** A scene as it is saved. */
+function snapshotOf({ elements, files, background }: Scene<any, any>) {
+  const data = { elements, appState: { viewBackgroundColor: background }, files };
+  return { data, pageCount: 1, itemCount: elements.length };
 }
 
 async function fetchUrlAsDataUrl(url: string): Promise<string> {
@@ -48,13 +77,15 @@ export default function ExcalidrawEditor({
   onAutoActivatePen,
   onChangeSnapshot,
   registerPdfInserter,
+  registerContent,
 }: ExcalidrawEditorProps) {
   const apiRef = useRef<any>(null);
   const [apiReady, setApiReady] = useState(false);
-  const lastFingerprintRef = useRef<string>('');
+  // The content last saved or taken from elsewhere.
+  const savedFingerprintRef = useRef<string>('');
+  const broadcastRef = useRef<ReturnType<typeof createSceneBroadcast<any, any>> | null>(null);
   const mountedReadyRef = useRef(false);
-  const applyingRemoteRef = useRef(false);
-  const lastSyncSentAtRef = useRef(0);
+  const applyingRef = useRef(false);
   const lastLaserSentAtRef = useRef(0);
   const librarySyncRef = useRef<ReturnType<typeof createLibrarySync<any>> | null>(null);
   // Read through a ref so that a new callback does not restart the library sync.
@@ -196,6 +227,7 @@ export default function ExcalidrawEditor({
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
       if (!libUrl) return;
       try {
+        await sync.flush();
         const res = await importExcalidrawLibraryUrl(libUrl);
         if (cancelled) return;
         await sync.replace(res.libraryItems, { openMenu: true });
@@ -232,6 +264,89 @@ export default function ExcalidrawEditor({
     }
   }, [palmRejection, gridEnabled, isTvViewer]);
 
+  // Shows a scene from elsewhere: it is neither saved nor sent back.
+  const showScene = useCallback(
+    (api: any, elements: readonly any[], files: Record<string, any>, background: string | undefined) => {
+      applyingRef.current = true;
+      try {
+        if (Object.keys(files).length > 0) api.addFiles(Object.values(files));
+        // The view and the selection are not part of the update, so they stay as they are.
+        api.updateScene({ elements, appState: background ? { viewBackgroundColor: background } : {} });
+        if (isTvViewer && elements.length > 0) {
+          // Always keep 100% of drawn elements cleanly framed inside 16:9 TV Bro without edge clipping!
+          api.scrollToContent?.(elements, { fitToViewport: true, viewportZoomFactor: 0.92 });
+        }
+        const shown = compactScene<any, any>(
+          api.getSceneElements(),
+          { ...api.getFiles(), ...files },
+          background ?? (api.getAppState().viewBackgroundColor || DEFAULT_BACKGROUND)
+        );
+        savedFingerprintRef.current = sceneFingerprint(shown);
+        broadcastRef.current?.applied(shown);
+        return shown;
+      } finally {
+        applyingRef.current = false;
+      }
+    },
+    [isTvViewer]
+  );
+
+  // Send this window's scene to the others. A layout effect, so that its cleanup runs before
+  // Excalidraw unmounts and no timer can read the scene it then empties.
+  useLayoutEffect(() => {
+    const api = apiRef.current;
+    if (!apiReady || !api || isTvViewer) return;
+    const broadcast = createSceneBroadcast<any, any>({
+      initial: sceneOfData(initialData),
+      read: () => readScene(api),
+      send: ({ elements, files, background }) =>
+        realtime.send({
+          type: 'excalidraw-sync',
+          boardId,
+          elements,
+          files,
+          appState: { viewBackgroundColor: background },
+        }),
+      now: () => performance.now(),
+      setTimer: (run, ms) => window.setTimeout(run, ms),
+      clearTimer: (id) => window.clearTimeout(id),
+    });
+    broadcastRef.current = broadcast;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') broadcast.flush();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', broadcast.flush);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', broadcast.flush);
+      broadcast.close();
+      broadcastRef.current = null;
+    };
+    // `initialData` is what the editor opened with; a new board is a new editor.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiReady, boardId, isTvViewer]);
+
+  // Offer the content to be replaced by the server's after a reconnect
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!apiReady || !api) return;
+    const pointers = createPointerIdle(window, (run) => window.setTimeout(run, 50));
+    const unregister = registerContent(boardId, 'excalidraw', {
+      read: () => snapshotOf(readScene(api)),
+      apply: (data) => {
+        const { elements, files, background } = sceneOfData(data);
+        return snapshotOf(showScene(api, elements, files, background));
+      },
+      normalize: (data) => data,
+      whenIdle: pointers.whenIdle,
+    });
+    return () => {
+      unregister();
+      pointers.dispose();
+    };
+  }, [apiReady, boardId, registerContent, showScene]);
+
   // Receive remote Excalidraw scene, auto-fit on TV, & library updates
   useEffect(() => {
     const unsub = realtime.subscribe((msg) => {
@@ -246,35 +361,13 @@ export default function ExcalidrawEditor({
       if (msg.boardId !== boardId) return;
 
       if (msg.type === 'excalidraw-sync') {
-        applyingRemoteRef.current = true;
-        if (msg.files && Object.keys(msg.files).length > 0 && api.addFiles) {
-          api.addFiles(Object.values(msg.files));
-        }
-        const nextAppState: any = {};
-        if (msg.appState?.viewBackgroundColor) {
-          nextAppState.viewBackgroundColor = msg.appState.viewBackgroundColor;
-        }
-        const nextElements = msg.elements || [];
-        api.updateScene({
-          elements: nextElements,
-          appState: nextAppState,
-        });
-        if (isTvViewer && nextElements.length > 0) {
-          // Always keep 100% of drawn elements cleanly framed inside 16:9 TV Bro without edge clipping!
-          api.scrollToContent?.(nextElements, {
-            fitToViewport: true,
-            viewportZoomFactor: 0.92,
-          });
-        }
-        setTimeout(() => {
-          applyingRemoteRef.current = false;
-        }, 30);
+        showScene(api, msg.elements || [], msg.files || {}, msg.appState?.viewBackgroundColor);
       } else if (msg.type === 'board-meta' && typeof msg.gridEnabled === 'boolean') {
         api.updateScene({ appState: { gridSize: msg.gridEnabled ? 20 : null } });
       }
     });
     return unsub;
-  }, [boardId, isTvViewer]);
+  }, [boardId, isTvViewer, showScene]);
 
   useEffect(() => {
     if (isTvViewer) return;
@@ -327,11 +420,9 @@ export default function ExcalidrawEditor({
   const preparedInitialData = useMemo(() => {
     const savedElements = Array.isArray(initialData?.elements) ? initialData.elements : [];
     const savedFiles = initialData?.files || {};
-    const savedBg = initialData?.appState?.viewBackgroundColor || '#FFFFFF';
+    const savedBg = initialData?.appState?.viewBackgroundColor || DEFAULT_BACKGROUND;
 
-    lastFingerprintRef.current = JSON.stringify(
-      savedElements.map((el: any) => [el.id, el.version])
-    );
+    savedFingerprintRef.current = sceneFingerprint(sceneOfData(initialData));
 
     return {
       elements: savedElements,
@@ -360,58 +451,18 @@ export default function ExcalidrawEditor({
 
   const handleChange = useCallback(
     (elements: readonly any[], appState: any, files: any) => {
-      if (!mountedReadyRef.current || isTvViewer || applyingRemoteRef.current) return;
-      const visibleElements = elements.filter((el) => !el.isDeleted);
+      if (!mountedReadyRef.current || isTvViewer || applyingRef.current) return;
+      const scene = compactScene<any, any>(elements, files, appState?.viewBackgroundColor || DEFAULT_BACKGROUND);
+      broadcastRef.current?.changed(scene);
 
-      const now = performance.now();
-      if (now - lastSyncSentAtRef.current >= 55) {
-        lastSyncSentAtRef.current = now;
-        const usedIds = new Set(visibleElements.filter((el) => el.fileId).map((el) => el.fileId));
-        const activeFiles: Record<string, any> = {};
-        if (files) {
-          for (const [fid, fdata] of Object.entries(files)) {
-            if (usedIds.has(fid)) activeFiles[fid] = fdata;
-          }
-        }
-        realtime.send({
-          type: 'excalidraw-sync',
-          boardId,
-          elements: visibleElements,
-          files: activeFiles,
-          appState: {
-            viewBackgroundColor: appState?.viewBackgroundColor || '#FFFFFF',
-          },
-        });
-      }
+      const fingerprint = sceneFingerprint(scene);
+      if (fingerprint === savedFingerprintRef.current) return;
+      savedFingerprintRef.current = fingerprint;
 
-      const fp =
-        JSON.stringify(visibleElements.map((el) => [el.id, el.version])) +
-        `|bg:${appState?.viewBackgroundColor || ''}`;
-      if (fp === lastFingerprintRef.current) return;
-      lastFingerprintRef.current = fp;
-
-      const usedFileIds = new Set(
-        visibleElements.filter((el) => el.fileId).map((el) => el.fileId)
-      );
-      const compactFiles: Record<string, any> = {};
-      if (files) {
-        for (const [fid, fdata] of Object.entries(files)) {
-          if (usedFileIds.has(fid)) {
-            compactFiles[fid] = fdata;
-          }
-        }
-      }
-
-      const snapshot = {
-        elements: visibleElements,
-        appState: {
-          viewBackgroundColor: appState?.viewBackgroundColor || '#FFFFFF',
-        },
-        files: compactFiles,
-      };
-      onChangeSnapshot(snapshot, 1, visibleElements.length);
+      const { data, pageCount, itemCount } = snapshotOf(scene);
+      onChangeSnapshot(data, pageCount, itemCount);
     },
-    [boardId, isTvViewer, onChangeSnapshot]
+    [isTvViewer, onChangeSnapshot]
   );
 
   return (

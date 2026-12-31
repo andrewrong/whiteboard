@@ -8,6 +8,7 @@ class RealtimeClient {
   private boardId: string | null = null;
   private connected = false;
   private statusListeners = new Set<(connected: boolean) => void>();
+  private dropped = new Set<string>();
 
   connect(role: 'presenter' | 'tv', boardId: string | null) {
     this.role = role;
@@ -85,7 +86,14 @@ class RealtimeClient {
     };
   }
 
+  /** The board is gone: none of its content is sent any more. */
+  drop(boardId: string) {
+    this.dropped.add(boardId);
+  }
+
   send(payload: any) {
+    const isContent = payload.type === 'excalidraw-sync' || payload.type === 'tldraw-diff';
+    if (isContent && this.dropped.has(payload.boardId)) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(payload));
     }

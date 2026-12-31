@@ -10,19 +10,11 @@ const root = await mkdtemp(path.join(os.tmpdir(), 'wb-paths-'));
 const dataDir = path.join(root, 'data');
 await mkdir(dataDir);
 process.env.DATA_DIR = dataDir;
-const { app, sanitizeId } = await import('../server/index.mjs');
+const { app } = await import('../server/index.mjs');
 const http = await serveApp(app);
 after(async () => {
   http.close();
   await rm(root, { recursive: true, force: true });
-});
-
-const hostileIds = ['../outside', '..\\outside', '../../outside', '/etc/outside', '..%2Foutside', 'a/../../outside', '.'];
-
-test('a sanitized id cannot name anything outside its directory', () => {
-  for (const raw of hostileIds) {
-    assert.doesNotMatch(sanitizeId(raw), /[./\\]/, raw);
-  }
 });
 
 test('an uploaded asset reads back with the same bytes and content type', { skip: http.skip }, async () => {

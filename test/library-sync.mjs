@@ -1,12 +1,13 @@
 // A librarySync wired to a fake server and a fake editor. Like Excalidraw, the editor
-// reports every change to its library, including the ones the sync applies.
+// reports every change to its library, including the ones the sync applies: at once, or
+// with `echo: 'later'` only after the apply has finished.
 import { createLibrarySync } from '../src/librarySync.ts';
 
 export const item = (id, label = id) => ({ id, label });
 
-export function setup(t, { server = [] } = {}) {
+export function setup(t, { server = [], echo = 'during' } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const world = { server, editor: [], saves: [], notices: [], reads: 0, readError: null, hold: null };
+  const world = { server, editor: [], saves: [], notices: [], reads: 0, readError: null, saveError: null, hold: null };
   const sync = createLibrarySync({
     fetchItems: async () => {
       world.reads += 1;
@@ -15,12 +16,18 @@ export function setup(t, { server = [] } = {}) {
       return world.server;
     },
     saveItems: async (items) => {
+      await world.holdSave;
+      if (world.saveError) throw world.saveError;
       world.saves.push(items);
       world.server = items;
+      // The server has the list; only its answer is still on the way.
+      await world.holdResponse;
     },
     applyItems: async (update) => {
       world.editor = update(world.editor);
-      sync.onChange(world.editor);
+      const reported = world.editor;
+      if (echo === 'during') sync.onChange(reported);
+      else setImmediate(() => sync.onChange(reported));
     },
     notify: (message) => world.notices.push(message),
   });
@@ -43,5 +50,11 @@ export function setup(t, { server = [] } = {}) {
       release();
     };
   };
-  return { world, sync, settle, edit, holdReads };
+  // Lets pending promises finish, moves the clock on, then lets what that started finish.
+  const pass = async (ms) => {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
+  return { world, sync, settle, edit, holdReads, pass };
 }

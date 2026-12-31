@@ -24,7 +24,14 @@ export type BoardSaveDeps = {
   clearTimer: (id: number) => void;
   onStatus: (boardId: string, status: SaveStatus) => void;
   onSaved: (meta: BoardMeta) => void;
+  /** True while content of the board must not be sent: the server's has to be read first. */
+  holds?: (boardId: string) => boolean;
+  /** The board was deleted elsewhere. */
+  onDeleted?: (boardId: string) => void;
 };
+
+/** The server's content as this page last loaded, saved or applied it. */
+export type SeenContent = { data: unknown; contentUpdatedAt: number };
 
 const SAVE_DELAY_MS = 750;
 // Browsers allow about 64 KiB for beacons and for requests kept alive.
@@ -36,6 +43,7 @@ const BACKUP_FAILED = '改动太大，无法在本机备份，请等保存完成
 // saving while the page closes.
 const LARGE_CONTENT_CHARS = 4_000_000;
 const LARGE_CONTENT = '画板较大，请等保存完成再关闭';
+const DELETED_ELSEWHERE = '画板已在别处被删除，修改不会保存';
 
 // The server's times of a record: of the whole of it, and of its content alone.
 type ServerTimes = { updatedAt: number; contentUpdatedAt?: number };
@@ -113,6 +121,9 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   // A backup failed while the page was hidden, and the user has not been told.
   let owesBackupNotice = false;
   let discarded = false;
+  let seen: SeenContent | undefined;
+  // This page is deleting the board: what it hears of that is its own doing.
+  let deleting = false;
   function covers(sent: Versions, held: Versions, name: Field): boolean {
     const sentVersion = sent[name];
     return sentVersion !== undefined && (held[name] ?? 0) <= sentVersion;
@@ -155,6 +166,14 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     baseContentUpdatedAt = contentUpdatedAt;
   }
 
+  function see(data: unknown, { updatedAt, contentUpdatedAt = updatedAt }: ServerTimes) {
+    seen = { data, contentUpdatedAt };
+  }
+
+  function held(fields: BoardFields): boolean {
+    return fields.data !== undefined && (deps.holds?.(boardId) ?? false);
+  }
+
   function tellBackupFailed() {
     owesBackupNotice = false;
     if (toldBackupFailed) return;
@@ -190,7 +209,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
 
   function writeBackup() {
     const payload = unconfirmed();
-    if (!payload) return;
+    if (!payload || discarded) return;
     try {
       setAsideOthers();
       const old = readBackup(deps.storage, backupKey);
@@ -251,9 +270,31 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     for (const name of fieldNames(fields)) versions[name] = version;
   }
 
+  /** Sends nothing from now on, and writes no backup. */
+  function stop() {
+    discarded = true;
+    clearTimer();
+    pending = null;
+  }
+
+  /** The board is gone: what the server has not confirmed stays in a backup on this device. */
+  function deleted() {
+    if (discarded || deleting) return;
+    writeBackup();
+    stop();
+    setStatus('error');
+    deps.notify(DELETED_ELSEWHERE);
+    deps.onDeleted?.(boardId);
+  }
+
   async function run(): Promise<boolean> {
     // While the debounce timer runs, the newest changes wait for it.
     while (pending && timer === null) {
+      if (held(pending)) {
+        writeBackup();
+        setStatus('error');
+        return false;
+      }
       const request: Request = { fields: pending, versions: {} };
       for (const name of fieldNames(pending)) request.versions[name] = versions[name];
       pending = null;
@@ -266,11 +307,16 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         const meta = await deps.send(boardId, payload, { keepalive });
         if (discarded) return true;
         rebase(meta);
+        if (request.fields.data !== undefined) see(request.fields.data, meta);
         clearBackup(request.versions);
         deps.onSaved(meta);
-      } catch {
+      } catch (error) {
         if (discarded) return true;
         pending = { ...request.fields, ...pending };
+        if (isRecord(error) && error.status === 404 && !deleting) {
+          deleted();
+          return false;
+        }
         writeBackup();
         setStatus('error');
         return false;
@@ -309,6 +355,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     flush,
     /** The user is back or the network is: tells what is owed, and sends what is unsaved. */
     resume(): void {
+      if (discarded) return;
       const unsaved = unconfirmed();
       if (unsaved && deps.isVisible()) {
         if (owesBackupNotice) tellBackupFailed();
@@ -336,8 +383,10 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     /** The page is closing: a request may not finish any more. */
     pagehide(): void {
       const payload = unconfirmed();
-      if (!payload) return;
+      if (!payload || discarded) return;
       writeBackup();
+      // The backup is left to a replay, which compares it with the server's content.
+      if (held(payload)) return;
       const body = JSON.stringify(numberedPayload(payload));
       // An accepted beacon confirms nothing: the changes stay unsaved, to be sent again
       // if the page comes back.
@@ -347,14 +396,26 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     status: (): SaveStatus => status,
     unconfirmed,
     /** The record just read: later changes are based on it, unless some are still unsaved. */
-    basedOn(record: ServerTimes): void {
-      if (!unconfirmed()) rebase(record);
+    basedOn(record: ServerTimes & { data?: unknown }): void {
+      if (unconfirmed()) return;
+      rebase(record);
+      // A list entry has no content.
+      if (record.data !== undefined) see(record.data, record);
     },
-    /** The board has been deleted: nothing of it is sent or kept any more. */
+    /** The server's content now shown, merged into the unsaved changes if there are some. */
+    adopt(record: ServerTimes & { data?: unknown }): void {
+      rebase(record);
+      see(record.data, record);
+    },
+    seen: (): SeenContent | undefined => seen,
+    deleted,
+    /** This page is about to delete the board, or has failed to. */
+    deleting(now: boolean): void {
+      deleting = now;
+    },
+    /** This page has deleted the board: nothing of it is sent or kept any more. */
     discard(): void {
-      discarded = true;
-      clearTimer();
-      pending = null;
+      stop();
       for (const key of backupKeys(deps.storage, boardId)) {
         removeBackup(deps.storage, key);
         removeBackup(deps.storage, `${RESTORED_PREFIX}${key}`);
@@ -379,8 +440,14 @@ export function createBoardSaves(deps: BoardSaveDeps) {
     return save;
   }
 
+  // The board object is kept, so that a late word of the deletion finds it discarded.
+  function discard(boardId: string): void {
+    board(boardId).discard();
+  }
+
   return {
     board,
+    discard,
     /**
      * Reads a board for the editor: sends what is unsaved, then has `replay` deal with the
      * backups, unless changes of this page are still unsaved. The record returned includes
@@ -420,9 +487,17 @@ export function createBoardSaves(deps: BoardSaveDeps) {
       );
       return turn;
     },
-    discard(boardId: string): void {
-      board(boardId).discard();
-      boards.delete(boardId);
+    /** Deletes a board for this page. Its backups go with it once `remove` has succeeded. */
+    async remove(boardId: string, remove: (id: string) => Promise<void>): Promise<void> {
+      const save = board(boardId);
+      save.deleting(true);
+      try {
+        await remove(boardId);
+      } catch (error) {
+        save.deleting(false);
+        throw error;
+      }
+      discard(boardId);
     },
     hide(): void {
       for (const save of boards.values()) save.hide();

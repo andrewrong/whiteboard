@@ -21,7 +21,11 @@ export async function createBoard(type: BoardType, title?: string): Promise<Boar
 
 export async function fetchBoard(id: string): Promise<BoardRecord> {
   const res = await fetch(`/api/boards/${encodeURIComponent(id)}`, { cache: 'no-store' });
-  if (!res.ok) throw new Error(res.status === 404 ? 'Board not found' : 'Failed to load board');
+  // Reading again after a reconnect tells a deleted board from other failures by the status.
+  if (!res.ok) {
+    const message = res.status === 404 ? 'Board not found' : 'Failed to load board';
+    throw Object.assign(new Error(message), { status: res.status });
+  }
   return res.json();
 }
 
