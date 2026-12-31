@@ -586,6 +586,7 @@ app.get('/api/assets/:id', async (req, res) => {
   const assetPath = path.join(assetsDir, id);
   const metaPath = path.join(assetsMetaDir, `${id}.json`);
   try {
+    if (!(await fsp.stat(assetPath)).isFile()) return res.status(404).end();
     let contentType = 'application/octet-stream';
     if (fs.existsSync(metaPath)) {
       const meta = JSON.parse(await fsp.readFile(metaPath, 'utf8'));
@@ -593,7 +594,16 @@ app.get('/api/assets/:id', async (req, res) => {
     }
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    fs.createReadStream(assetPath).pipe(res);
+    const stream = fs.createReadStream(assetPath);
+    stream.on('error', (err) => {
+      console.error('[assets] read failed:', err.code || err.name);
+      // Once headers are out the status cannot change, so cut the response short.
+      if (res.headersSent) return res.destroy();
+      res.removeHeader('Cache-Control');
+      res.removeHeader('Content-Type');
+      res.status(500).end();
+    });
+    stream.pipe(res);
   } catch {
     res.status(404).end();
   }
@@ -662,7 +672,17 @@ function broadcastToBoard(boardId, payloadObj, senderWs = null) {
   }
 }
 
+// An unhandled 'error' event ends the process. ws already closes the failing
+// connection, so only the error code is logged, never message content.
+wss.on('error', (err) => {
+  console.error('[ws] server error:', err.code || err.name);
+});
+
 wss.on('connection', (ws, req) => {
+  ws.on('error', (err) => {
+    console.error('[ws] connection error:', err.code || err.name);
+  });
+
   const url = new URL(req.url || '/ws', 'http://localhost');
   ws.role = url.searchParams.get('role') === 'tv' ? 'tv' : 'presenter';
   ws.boardId = sanitizeId(url.searchParams.get('boardId') || '') || null;
@@ -692,7 +712,7 @@ wss.on('connection', (ws, req) => {
     setActiveStage(ws.boardId);
   }
 
-  ws.on('message', (data) => {
+  function handleMessage(data) {
     let msg;
     try {
       msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
@@ -700,6 +720,8 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (!msg || typeof msg.type !== 'string') return;
+    // The client sends null for "no board"; any other non-string is malformed.
+    if (msg.boardId != null && typeof msg.boardId !== 'string') return;
 
     if (msg.type === 'join-board') {
       const bid = sanitizeId(msg.boardId);
@@ -730,11 +752,12 @@ wss.on('connection', (ws, req) => {
     if (!targetBoard) return;
 
     if (msg.type === 'viewport') {
-      lastViewportByBoard.set(targetBoard, msg);
       if (ws.role === 'presenter' && activeStageBoardId !== targetBoard && boardsIndex.has(targetBoard)) {
         setActiveStage(targetBoard);
       }
       broadcastToBoard(targetBoard, msg, ws);
+      // Stored only after the broadcast has serialized it: each later join serializes it again.
+      lastViewportByBoard.set(targetBoard, msg);
       return;
     }
 
@@ -747,6 +770,14 @@ wss.on('connection', (ws, req) => {
         setActiveStage(targetBoard);
       }
       broadcastToBoard(targetBoard, msg, ws);
+    }
+  }
+
+  ws.on('message', (data) => {
+    try {
+      handleMessage(data);
+    } catch (err) {
+      console.error('[ws] message failed:', err.name);
     }
   });
 
@@ -772,9 +803,14 @@ pingTimer.unref();
 wss.on('close', () => clearInterval(pingTimer));
 
 if (import.meta.main) {
+  // ws re-emits server errors on wss, where they are only logged; a failed listen must still exit.
+  server.once('error', (err) => {
+    console.error('[whiteboard] cannot listen:', err.message);
+    process.exit(1);
+  });
   server.listen(port, '0.0.0.0', () => {
     console.log(`[whiteboard] HTTP + WS listening on http://0.0.0.0:${port} (data: ${dataDir})`);
   });
 }
 
-export { app, saveBoardUpdate, writeJsonAtomic, mergeAndSaveLibrary, sanitizeId };
+export { app, server, saveBoardUpdate, writeJsonAtomic, mergeAndSaveLibrary, sanitizeId };
