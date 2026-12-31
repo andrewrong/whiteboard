@@ -40,11 +40,15 @@ export function setup({ tabId = 'tab-a', storage = fakeStorage() } = {}) {
   let timerId = 0;
   const saves = createBoardSaves({
     tabId,
-    send: (boardId, payload) =>
+    // The save number is kept apart, so that `payload` holds just the changed fields.
+    send: (boardId, { save, ...payload }, options) =>
       new Promise((resolve, reject) => {
         world.sends.push({
           boardId,
           payload,
+          save,
+          keepalive: options?.keepalive === true,
+          backupAtSend: JSON.parse(storage.getItem(key(boardId, tabId)) ?? 'null'),
           ok: async (updatedAt = world.time) => {
             resolve({ id: boardId, updatedAt });
             await settle();
@@ -56,7 +60,7 @@ export function setup({ tabId = 'tab-a', storage = fakeStorage() } = {}) {
         });
       }),
     beacon: (boardId, body) => {
-      world.beacons.push({ boardId, body });
+      world.beacons.push({ boardId, body, backupAtSend: JSON.parse(storage.getItem(key(boardId, tabId)) ?? 'null') });
       return world.beaconAccepts;
     },
     storage,

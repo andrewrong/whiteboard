@@ -1,16 +1,19 @@
 // Saves a board's changes, one request at a time. A change counts as saved only when the
 // server has confirmed it. No React or DOM here: everything outside is passed in.
-import { BACKUP_PREFIX, backupKeys, fieldNames, isRecord, parseFields } from './backupReplay.ts';
-import type { BackupStorage, BoardFields } from './backupReplay.ts';
+import { BACKUP_PREFIX, backupKeys, fieldNames, isRecord, parseFields, parseSaveNumber } from './backupReplay.ts';
+import type { BackupStorage, BoardFields, SaveNumber } from './backupReplay.ts';
 import type { BoardMeta, SaveStatus } from './types.ts';
 
 export type { BackupStorage, BoardFields };
+
+/** A request body. One with `data` says which save of this page it is. */
+export type SavePayload = BoardFields & { save?: SaveNumber };
 
 export type BoardSaveDeps = {
   /** Identifies this browser tab; every tab has its own backups. */
   tabId: string;
   /** Resolves only when the server has confirmed the save. */
-  send: (boardId: string, payload: BoardFields) => Promise<BoardMeta>;
+  send: (boardId: string, payload: SavePayload, options?: { keepalive: boolean }) => Promise<BoardMeta>;
   /** True when the browser has taken the body over. */
   beacon: (boardId: string, body: string) => boolean;
   storage: BackupStorage;
@@ -24,19 +27,30 @@ export type BoardSaveDeps = {
 };
 
 const SAVE_DELAY_MS = 750;
-// Browsers allow about 64 KiB for beacons.
-const BEACON_LIMIT_BYTES = 60_000;
+// Browsers allow about 64 KiB for beacons and for requests kept alive.
+const UNLOAD_LIMIT_BYTES = 60_000;
 // Older versions noted here which parts of a backup the server had confirmed.
 const RESTORED_PREFIX = 'wb_restored_';
 const BACKUP_FAILED = '改动太大，无法在本机备份，请等保存完成再关闭';
+// Content of more characters than this may not fit in the browser's storage, nor finish
+// saving while the page closes.
+const LARGE_CONTENT_CHARS = 4_000_000;
+const LARGE_CONTENT = '画板较大，请等保存完成再关闭';
 
 // The server's times of a record: of the whole of it, and of its content alone.
 type ServerTimes = { updatedAt: number; contentUpdatedAt?: number };
-type Backup = { savedAt: number; baseUpdatedAt: number; baseContentUpdatedAt: number; payload: BoardFields };
+type Backup = {
+  savedAt: number;
+  baseUpdatedAt: number;
+  baseContentUpdatedAt: number;
+  payload: BoardFields;
+  /** The number of the content in `payload`. */
+  save?: SaveNumber;
+};
 // Each change of a field gets a higher number, to tell which value a request or backup holds.
 type Field = keyof BoardFields;
 type Versions = Partial<Record<Field, number>>;
-type Request = { fields: BoardFields; versions: Versions; handedOff: boolean };
+type Request = { fields: BoardFields; versions: Versions };
 
 /** Null when there is no readable backup under this key. */
 function readBackup(storage: BackupStorage, key: string): Backup | null {
@@ -46,7 +60,9 @@ function readBackup(storage: BackupStorage, key: string): Backup | null {
     const baseUpdatedAt = typeof value.baseUpdatedAt === 'number' ? value.baseUpdatedAt : 0;
     const baseContentUpdatedAt =
       typeof value.baseContentUpdatedAt === 'number' ? value.baseContentUpdatedAt : baseUpdatedAt;
-    return { savedAt: value.savedAt, baseUpdatedAt, baseContentUpdatedAt, payload: parseFields(value.payload) };
+    const payload = parseFields(value.payload);
+    const save = parseSaveNumber(value.save);
+    return { savedAt: value.savedAt, baseUpdatedAt, baseContentUpdatedAt, payload, save };
   } catch {
     // Storage is unavailable or the entry is damaged: nothing can be restored from it.
     return null;
@@ -61,6 +77,16 @@ function removeBackup(storage: BackupStorage, key: string) {
   }
 }
 
+/** Unique enough among the page loads that save one board; the server takes [a-zA-Z0-9_-]. */
+function newSession(): string {
+  // Not crypto.randomUUID: the app is also served over plain HTTP.
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10).padEnd(8, '0')}`;
+}
+
+function fitsUnload(body: string): boolean {
+  return new TextEncoder().encode(body).length <= UNLOAD_LIMIT_BYTES;
+}
+
 function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   // Changes not sent yet, or sent and failed.
   let pending: BoardFields | null = null;
@@ -72,12 +98,20 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   const backupKey = `${BACKUP_PREFIX}${boardId}:${deps.tabId}`;
   let version = 0;
   const versions: Versions = {};
+  // Saves of content are numbered within one open of the board.
+  let session = newSession();
+  let seq = 0;
+  let numbered: { version: number; save: SaveNumber } | null = null;
   // What this page wrote to the backup. A field left by an earlier page has no number.
   const backedUp: Versions = {};
   // The entry this page last wrote under backupKey. Anything else there was left by an
   // earlier load of the tab, or changed by a replay: it waits for a replay of its own.
   let written: string | null = null;
-  let warned = false;
+  // Each notice is given once for one open of the board.
+  let toldBackupFailed = false;
+  let toldLarge = false;
+  // A backup failed while the page was hidden, and the user has not been told.
+  let owesBackupNotice = false;
   let discarded = false;
   function covers(sent: Versions, held: Versions, name: Field): boolean {
     const sentVersion = sent[name];
@@ -98,13 +132,42 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
 
   /** Everything the server has not confirmed. */
   function unconfirmed(): BoardFields | null {
-    const sent = inflight && !inflight.handedOff ? inflight.fields : null;
+    const sent = inflight?.fields;
     return sent || pending ? { ...sent, ...pending } : null;
+  }
+
+  /** The number of this version of the content: the same whenever it is sent or backed up. */
+  function numberOf(dataVersion: number): SaveNumber {
+    if (numbered?.version !== dataVersion) {
+      seq += 1;
+      numbered = { version: dataVersion, save: { session, seq } };
+    }
+    return numbered.save;
+  }
+
+  /** `fields` as sent; `sentVersions` tells which content they hold, by default the newest. */
+  function numberedPayload(fields: BoardFields, sentVersions: Versions = versions): SavePayload {
+    return fields.data === undefined ? fields : { ...fields, save: numberOf(sentVersions.data ?? 0) };
   }
 
   function rebase({ updatedAt, contentUpdatedAt = updatedAt }: ServerTimes) {
     baseUpdatedAt = updatedAt;
     baseContentUpdatedAt = contentUpdatedAt;
+  }
+
+  function tellBackupFailed() {
+    owesBackupNotice = false;
+    if (toldBackupFailed) return;
+    toldBackupFailed = true;
+    deps.notify(BACKUP_FAILED);
+  }
+
+  /** Warns ahead that a large board should not be closed before it is saved. */
+  function tellIfLarge(data: unknown) {
+    if (toldLarge || data === undefined || !deps.isVisible()) return;
+    if (JSON.stringify(data).length <= LARGE_CONTENT_CHARS) return;
+    toldLarge = true;
+    deps.notify(LARGE_CONTENT);
   }
 
   /** False when the entry under backupKey is not this page's, or cannot be read. */
@@ -139,19 +202,18 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         baseUpdatedAt: keepsOld ? old.baseUpdatedAt : baseUpdatedAt,
         baseContentUpdatedAt: keepsOld ? old.baseContentUpdatedAt : baseContentUpdatedAt,
         payload: { ...old?.payload, ...payload },
+        save: payload.data === undefined ? old?.save : numberOf(versions.data ?? 0),
       };
       const entry = JSON.stringify(backup);
       deps.storage.setItem(backupKey, entry);
       written = entry;
     } catch (error) {
       console.warn('The changes were not backed up', error);
-      if (!warned && deps.isVisible()) {
-        warned = true;
-        deps.notify(BACKUP_FAILED);
-      }
+      if (deps.isVisible()) tellBackupFailed();
+      else owesBackupNotice = true;
       return;
     }
-    warned = false;
+    owesBackupNotice = false;
     for (const name of fieldNames(payload)) backedUp[name] = versions[name];
   }
 
@@ -166,12 +228,14 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     }
     // Newer content than the content just confirmed is now based on that.
     const base = sent.data === undefined ? {} : { baseUpdatedAt, baseContentUpdatedAt };
+    // The number goes with the content.
+    const save = rest.data === undefined ? undefined : backup.save;
     try {
       if (fieldNames(rest).length === 0) {
         deps.storage.removeItem(backupKey);
         written = null;
       } else {
-        const entry = JSON.stringify({ ...backup, ...base, payload: rest });
+        const entry = JSON.stringify({ ...backup, ...base, save, payload: rest });
         deps.storage.setItem(backupKey, entry);
         written = entry;
       }
@@ -190,20 +254,22 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   async function run(): Promise<boolean> {
     // While the debounce timer runs, the newest changes wait for it.
     while (pending && timer === null) {
-      const request: Request = { fields: pending, versions: {}, handedOff: false };
+      const request: Request = { fields: pending, versions: {} };
       for (const name of fieldNames(pending)) request.versions[name] = versions[name];
       pending = null;
       inflight = request;
       setStatus('saving');
+      tellIfLarge(request.fields.data);
       try {
-        const meta = await deps.send(boardId, request.fields);
+        const payload = numberedPayload(request.fields, request.versions);
+        const keepalive = !deps.isVisible() && fitsUnload(JSON.stringify(payload));
+        const meta = await deps.send(boardId, payload, { keepalive });
         if (discarded) return true;
         rebase(meta);
         clearBackup(request.versions);
         deps.onSaved(meta);
       } catch {
-        // A handed off request is the browser's job; its fields must not overwrite newer ones.
-        if (request.handedOff) continue;
+        if (discarded) return true;
         pending = { ...request.fields, ...pending };
         writeBackup();
         setStatus('error');
@@ -231,6 +297,8 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     change(fields: BoardFields): void {
       if (discarded) return;
       add(fields);
+      // A hidden page may be shut down before the timer runs.
+      if (!deps.isVisible()) writeBackup();
       clearTimer();
       timer = deps.setTimer(() => {
         timer = null;
@@ -239,23 +307,42 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       setStatus('saving');
     },
     flush,
+    /** The user is back or the network is: tells what is owed, and sends what is unsaved. */
+    resume(): void {
+      const unsaved = unconfirmed();
+      if (unsaved && deps.isVisible()) {
+        if (owesBackupNotice) tellBackupFailed();
+        tellIfLarge(unsaved.data);
+      }
+      // A request under way may have been cut off while the page was away.
+      if (running) void running.then((confirmed) => confirmed || flush());
+      else void flush();
+    },
+    /** The page is hidden and may be shut down without notice. */
+    hide(): void {
+      writeBackup();
+      void flush();
+    },
+    /** The record has just been read for the editor. */
+    reopened(): void {
+      if (unconfirmed()) return;
+      session = newSession();
+      seq = 0;
+      numbered = null;
+      toldBackupFailed = false;
+      toldLarge = false;
+      owesBackupNotice = false;
+    },
     /** The page is closing: a request may not finish any more. */
     pagehide(): void {
       const payload = unconfirmed();
       if (!payload) return;
-      const body = JSON.stringify(payload);
-      const fits = new TextEncoder().encode(body).length <= BEACON_LIMIT_BYTES;
-      if (fits && deps.beacon(boardId, body)) {
-        // A backup from a failed save must not fall behind what is being sent.
-        if (ownsBackup()) writeBackup();
-        clearTimer();
-        pending = null;
-        if (inflight) inflight.handedOff = true;
-        else setStatus('saved');
-        return;
-      }
       writeBackup();
-      void flush();
+      const body = JSON.stringify(numberedPayload(payload));
+      // An accepted beacon confirms nothing: the changes stay unsaved, to be sent again
+      // if the page comes back.
+      if (fitsUnload(body) && deps.beacon(boardId, body)) clearTimer();
+      else void flush();
     },
     status: (): SaveStatus => status,
     unconfirmed,
@@ -268,7 +355,6 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       discarded = true;
       clearTimer();
       pending = null;
-      if (inflight) inflight.handedOff = true;
       for (const key of backupKeys(deps.storage, boardId)) {
         removeBackup(deps.storage, key);
         removeBackup(deps.storage, `${RESTORED_PREFIX}${key}`);
@@ -317,6 +403,7 @@ export function createBoardSaves(deps: BoardSaveDeps) {
           }
         }
         save.basedOn(record);
+        save.reopened();
         // What the record may be missing stays shown, even once a retry has confirmed it.
         const held = save.unconfirmed();
         await save.flush();
@@ -337,11 +424,14 @@ export function createBoardSaves(deps: BoardSaveDeps) {
       board(boardId).discard();
       boards.delete(boardId);
     },
+    hide(): void {
+      for (const save of boards.values()) save.hide();
+    },
     pagehide(): void {
       for (const save of boards.values()) save.pagehide();
     },
     flushAll(): void {
-      for (const save of boards.values()) void save.flush();
+      for (const save of boards.values()) save.resume();
     },
   };
 }

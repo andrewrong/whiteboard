@@ -10,6 +10,9 @@ export type BoardFields = {
   gridEnabled?: boolean;
 };
 
+/** Which save of which page load a request is; the server keeps the highest of each. */
+export type SaveNumber = { session: string; seq: number };
+
 export type BackupStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
 
 export const BACKUP_PREFIX = 'wb_offline_backup_';
@@ -17,17 +20,30 @@ export const BACKUP_PREFIX = 'wb_offline_backup_';
 export type ReplayDeps = {
   storage: BackupStorage;
   /** Resolves only when the server has confirmed the save. */
-  save: (boardId: string, payload: BoardFields) => Promise<BoardMeta>;
+  save: (boardId: string, payload: BoardFields & { save?: SaveNumber }) => Promise<BoardMeta>;
   duplicate: (boardId: string) => Promise<BoardMeta>;
   onSaved: (meta: BoardMeta) => void;
   notify: (message: string) => void;
 };
 
 /** The server's record of the board being opened. */
-export type ReplayRecord = BoardFields & { id: string; title: string; updatedAt: number };
+export type ReplayRecord = BoardFields & {
+  id: string;
+  title: string;
+  updatedAt: number;
+  /** When `data` last changed; records written by older servers lack it. */
+  contentUpdatedAt?: number;
+  /** The highest number the server has received from each page load. */
+  recentSaves?: SaveNumber[];
+};
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function parseSaveNumber(value: unknown): SaveNumber | undefined {
+  if (!isRecord(value) || typeof value.session !== 'string' || typeof value.seq !== 'number') return undefined;
+  return { session: value.session, seq: value.seq };
 }
 
 export function fieldNames(fields: BoardFields): (keyof BoardFields)[] {
@@ -62,26 +78,36 @@ export function backupKeys(storage: BackupStorage, boardId: string): string[] {
 
 type Entry = {
   key: string;
+  /** What is stored under `key`, as last read or written by this replay. */
+  text: string;
   raw: Record<string, unknown>;
   savedAt: number;
   /** Undefined in the old format. */
   baseUpdatedAt: number | undefined;
+  /** Likewise of the content alone; older backups have none. */
+  baseContentUpdatedAt: number | undefined;
   payload: BoardFields;
+  /** The number of the content in `payload`; older backups have none. */
+  save: SaveNumber | undefined;
 };
 
 /** Null when the entry is not a usable backup; it then stays as it is. */
 function readEntry(storage: BackupStorage, key: string): Entry | null {
   try {
-    const raw: unknown = JSON.parse(storage.getItem(key) ?? 'null');
+    const text = storage.getItem(key) ?? 'null';
+    const raw: unknown = JSON.parse(text);
     if (!isRecord(raw) || !isRecord(raw.payload)) return null;
     const { data } = raw.payload;
     if (data !== undefined && !isRecord(data)) return null;
     return {
       key,
+      text,
       raw,
       savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0,
       baseUpdatedAt: typeof raw.baseUpdatedAt === 'number' ? raw.baseUpdatedAt : undefined,
+      baseContentUpdatedAt: typeof raw.baseContentUpdatedAt === 'number' ? raw.baseContentUpdatedAt : undefined,
       payload: parseFields(raw.payload),
+      save: parseSaveNumber(raw.save),
     };
   } catch (error) {
     console.warn('A backup cannot be read', error);
@@ -96,6 +122,29 @@ function sameJson(a: unknown, b: unknown): boolean {
   if (!isRecord(b)) return false;
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length && keys.every((key) => key in b && sameJson(a[key], b[key]));
+}
+
+/** True when the server has received this save, or a later one of the same page load. */
+function hasArrived(record: ReplayRecord, save: SaveNumber): boolean {
+  return record.recentSaves?.some((last) => last.session === save.session && last.seq >= save.seq) ?? false;
+}
+
+/** True when the server's content is still the one the backup is based on. */
+function isContentBase(record: ReplayRecord, entry: Entry): boolean {
+  if (record.contentUpdatedAt === undefined || entry.baseContentUpdatedAt === undefined) {
+    return entry.baseUpdatedAt === record.updatedAt;
+  }
+  return entry.baseContentUpdatedAt === record.contentUpdatedAt;
+}
+
+/** False once another tab has rewritten or removed the entry. */
+function isAsRead(storage: BackupStorage, entry: Entry): boolean {
+  return storage.getItem(entry.key) === entry.text;
+}
+
+/** A rewritten entry stays for the next time. */
+function removeEntry(storage: BackupStorage, entry: Entry): void {
+  if (isAsRead(storage, entry)) storage.removeItem(entry.key);
 }
 
 const COPY_SUFFIX = '（未保存的修改）';
@@ -116,7 +165,11 @@ async function saveAsCopy(record: ReplayRecord, entry: Entry, deps: ReplayDeps):
   const makeCopy = async () => {
     const { id } = await deps.duplicate(record.id);
     try {
-      deps.storage.setItem(entry.key, JSON.stringify({ ...entry.raw, copyId: id }));
+      if (isAsRead(deps.storage, entry)) {
+        const text = JSON.stringify({ ...entry.raw, copyId: id });
+        deps.storage.setItem(entry.key, text);
+        entry.text = text;
+      }
     } catch (error) {
       // The copy is still written now; only a later try would make another one.
       console.warn('The id of the copy cannot be noted', error);
@@ -131,7 +184,7 @@ async function saveAsCopy(record: ReplayRecord, entry: Entry, deps: ReplayDeps):
     if (noted === null || !isGone(error)) throw error;
     meta = await deps.save(await makeCopy(), payload);
   }
-  deps.storage.removeItem(entry.key);
+  removeEntry(deps.storage, entry);
   deps.onSaved(meta);
   deps.notify(`本机有未保存的修改，已另存为「${title}」`);
 }
@@ -146,21 +199,32 @@ export async function replayBackups<T extends ReplayRecord>(record: T, deps: Rep
     .flatMap((key) => readEntry(deps.storage, key) ?? [])
     .sort((a, b) => b.savedAt - a.savedAt);
   for (const entry of entries) {
-    const { key, baseUpdatedAt, payload } = entry;
+    const { baseUpdatedAt, payload, save } = entry;
     try {
+      if (!isAsRead(deps.storage, entry)) continue;
       // A backup with a copy was found to diverge from the board before.
-      const unchanged = entry.raw.copyId === undefined && baseUpdatedAt === shown.updatedAt;
+      const diverged = entry.raw.copyId !== undefined;
+      // Nothing of the board has been written since, its title and grid included.
+      const unchanged = !diverged && baseUpdatedAt === shown.updatedAt;
       const same = (name: keyof BoardFields) => sameJson(payload[name], shown[name]);
-      if (fieldNames(payload).every(same) || (!unchanged && payload.data !== undefined && same('data'))) {
-        deps.storage.removeItem(key);
-      } else if (unchanged) {
-        const meta = await deps.save(shown.id, payload);
-        shown = { ...shown, ...payload, ...meta };
-        deps.storage.removeItem(key);
+      const hasContent = payload.data !== undefined;
+      const arrived = hasContent && ((save !== undefined && hasArrived(shown, save)) || same('data'));
+      // Content the server has is done with; a title or the grid beside it may not be.
+      const rest = arrived ? parseFields({ title: payload.title, gridEnabled: payload.gridEnabled }) : payload;
+      if (fieldNames(rest).every(same)) {
+        removeEntry(deps.storage, entry);
+      } else if (rest.data === undefined ? unchanged : !diverged && isContentBase(shown, entry)) {
+        // A title or grid written to the board since is newer than the backup's.
+        const { data, pageCount, itemCount } = rest;
+        const fields = unchanged ? rest : parseFields({ data, pageCount, itemCount });
+        const numbered = data !== undefined && save !== undefined;
+        const meta = await deps.save(shown.id, numbered ? { ...fields, save } : fields);
+        shown = { ...shown, ...fields, ...meta };
+        removeEntry(deps.storage, entry);
         deps.onSaved(meta);
-      } else if (payload.data === undefined) {
+      } else if (rest.data === undefined) {
         // Only a title or the grid: the board's newer ones win.
-        deps.storage.removeItem(key);
+        removeEntry(deps.storage, entry);
       } else {
         await saveAsCopy(shown, entry, deps);
       }

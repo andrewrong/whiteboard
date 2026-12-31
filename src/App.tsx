@@ -12,9 +12,9 @@ import {
   uploadPdfAndRender,
   type RenderedPdfPage,
 } from './api';
-import { replayBackups } from './backupReplay';
+import { boardReplay, connectBoardPage } from './boardPageEvents';
 import { createBoardSaves } from './boardSave';
-import { claimTabId, keepTabId, releaseTabId } from './tabId';
+import { claimTabId } from './tabId';
 import { realtime } from './realtime';
 import type { BoardMeta, BoardRecord, BoardType, SaveStatus } from './types';
 import { Bookshelf } from './components/Bookshelf';
@@ -217,18 +217,13 @@ export function App() {
     setBoardLoading(true);
     setBoardError(null);
 
-    // A TV only shows boards: it leaves the backups to the device that draws.
-    const replay =
-      routeMode === 'tv'
-        ? undefined
-        : (record: BoardRecord) =>
-            replayBackups(record, {
-              storage: backupStorage,
-              save: updateBoard,
-              duplicate: duplicateBoard,
-              onSaved: (meta) => setBoards((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]),
-              notify: showToast,
-            });
+    const replay = boardReplay<BoardRecord>(routeMode === 'tv', {
+      storage: backupStorage,
+      save: updateBoard,
+      duplicate: duplicateBoard,
+      onSaved: (meta) => setBoards((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]),
+      notify: showToast,
+    });
 
     saves
       .open(effectiveBoardId, fetchBoard, replay)
@@ -258,31 +253,7 @@ export function App() {
     await saves.board(activeBoardId).flush();
   }, [routeMode, activeBoardId, saves]);
 
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') saves.flushAll();
-    };
-    const onPageHide = () => {
-      keepTabId();
-      saves.pagehide();
-    };
-    const onPageShow = (e: PageTransitionEvent) => {
-      releaseTabId();
-      if (e.persisted) saves.flushAll();
-    };
-    const onOnline = () => saves.flushAll();
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('pagehide', onPageHide);
-    window.addEventListener('pageshow', onPageShow);
-    window.addEventListener('online', onOnline);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('pagehide', onPageHide);
-      window.removeEventListener('pageshow', onPageShow);
-      window.removeEventListener('online', onOnline);
-    };
-  }, [saves]);
+  useEffect(() => connectBoardPage({ window, document, saves }), [saves]);
 
   const handleSnapshotChange = useCallback(
     (boardId: string, data: unknown, pageCount: number, itemCount: number) => {
