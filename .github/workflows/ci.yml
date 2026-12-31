@@ -22,5 +22,7 @@ jobs:
         run: npx tsc --noEmit
       - name: server syntax
         run: node --check server/index.mjs
+      - name: test
+        run: ls test/*.test.mjs && node --test test/*.test.mjs
       - name: build
         run: npm run build
