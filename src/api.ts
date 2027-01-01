@@ -1,4 +1,4 @@
-import type { BackupStorage, SavePayload } from './boardSave';
+import type { BackupStorage, SavePayload, SavedBoard } from './boardSave';
 import type { BoardMeta, BoardRecord, BoardType } from './types';
 
 export async function fetchBoards(): Promise<BoardMeta[]> {
@@ -30,7 +30,7 @@ export async function fetchBoard(id: string): Promise<BoardRecord> {
 }
 
 /** `keepalive` lets the request outlive the page; browsers limit its body to about 64 KiB. */
-export async function updateBoard(id: string, payload: SavePayload, options?: { keepalive: boolean }): Promise<BoardMeta> {
+export async function updateBoard(id: string, payload: SavePayload, options?: { keepalive: boolean }): Promise<SavedBoard> {
   const res = await fetch(`/api/boards/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -38,9 +38,13 @@ export async function updateBoard(id: string, payload: SavePayload, options?: { 
     keepalive: options?.keepalive,
   });
   // Replaying a backup tells a missing board from other failures by the status.
-  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  // A 409 carries the board as the server has it now.
+  if (!res.ok) {
+    const board = res.status === 409 ? (await res.json()).board : undefined;
+    throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status, board });
+  }
   const json = await res.json();
-  return json.board;
+  return { ...json.board, savedRev: json.savedRev };
 }
 
 /** True when the browser has taken the body over; it does not say that the server has it. */

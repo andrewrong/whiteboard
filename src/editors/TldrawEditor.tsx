@@ -4,6 +4,8 @@ import 'tldraw/tldraw.css';
 import assetUrls from '../tldrawAssetUrls.json';
 import { uploadDataUrlAsset, type RenderedPdfPage } from '../api';
 import { isRecord, sameJson } from '../backupReplay';
+import type { BoardEdit } from '../boardSave';
+import { applyDiff } from '../liveApply';
 import { createPointerIdle } from '../pointerIdle';
 import type { BoardContent, RegisterContent } from '../reconnectSync';
 import { realtime } from '../realtime';
@@ -16,9 +18,11 @@ interface TldrawEditorProps {
   palmRejection: boolean;
   gridEnabled: boolean;
   onAutoActivatePen: () => void;
-  onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number) => void;
+  onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number, edit?: BoardEdit) => void;
   registerPdfInserter?: (fn: ((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null) => void;
   registerContent: RegisterContent;
+  /** See `unsaved` of the reconnect sync. */
+  unsavedIds: (boardId: string, arriving?: readonly string[]) => ReadonlySet<string> | null;
 }
 
 /** The content as it is saved. */
@@ -30,10 +34,16 @@ function snapshotOf(editor: Editor) {
   return { data: snapshot, pageCount, itemCount };
 }
 
+/** The store reports changes a frame later; a new listener makes it report what is waiting. */
+function reportNow(editor: Editor): void {
+  editor.store.listen(() => {})();
+}
+
 /** The content for a reconnect to read and replace. */
 function contentOf(editor: Editor, whenIdle: () => Promise<void>): BoardContent {
   return {
     read: () => snapshotOf(editor),
+    report: () => reportNow(editor),
     // As remote changes these are not saved or sent back; the camera and selection stay.
     apply: (data) => {
       if (isRecord(data) && isRecord(data.store)) {
@@ -71,6 +81,7 @@ export default function TldrawEditor({
   onChangeSnapshot,
   registerPdfInserter,
   registerContent,
+  unsavedIds,
 }: TldrawEditorProps) {
   const editorRef = useRef<Editor | null>(null);
   const isHydratingRef = useRef(true);
@@ -191,13 +202,22 @@ export default function TldrawEditor({
       if (!editor || msg.boardId !== boardId) return;
 
       if (msg.type === 'tldraw-diff') {
+        // So that a stroke under way counts as unsaved.
+        reportNow(editor);
+        const arriving: TLRecord[] = Array.isArray(msg.toPut) ? msg.toPut : [];
+        const unsaved = unsavedIds(
+          boardId,
+          arriving.map((record) => record.id)
+        );
+        if (!unsaved) return;
+        const { toPut, toRemove } = applyDiff<TLRecord, TLRecord['id']>(
+          arriving,
+          Array.isArray(msg.toRemove) ? msg.toRemove : [],
+          unsaved
+        );
         editor.store.mergeRemoteChanges(() => {
-          if (Array.isArray(msg.toPut) && msg.toPut.length > 0) {
-            editor.store.put(msg.toPut);
-          }
-          if (Array.isArray(msg.toRemove) && msg.toRemove.length > 0) {
-            editor.store.remove(msg.toRemove);
-          }
+          if (toPut.length > 0) editor.store.put(toPut);
+          if (toRemove.length > 0) editor.store.remove(toRemove);
         });
       } else if (msg.type === 'board-meta' && typeof msg.gridEnabled === 'boolean') {
         editor.updateInstanceState({ isGridMode: msg.gridEnabled });
@@ -214,7 +234,7 @@ export default function TldrawEditor({
     });
 
     return unsub;
-  }, [boardId, isTvViewer]);
+  }, [boardId, isTvViewer, unsavedIds]);
 
   useEffect(() => {
     if (isTvViewer) return;
@@ -378,7 +398,11 @@ export default function TldrawEditor({
 
           const payload = extractCurrentPayload();
           if (payload) {
-            onChangeSnapshot(payload.data, payload.pageCount, payload.itemCount);
+            const edit: BoardEdit = {
+              ids: [...toPut.map((record: any) => record.id), ...toRemove],
+              deleted: toRemove.map((id) => ({ id })),
+            };
+            onChangeSnapshot(payload.data, payload.pageCount, payload.itemCount, edit);
           }
         },
         { source: 'user', scope: 'document' }

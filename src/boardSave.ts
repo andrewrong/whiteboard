@@ -2,18 +2,24 @@
 // server has confirmed it. No React or DOM here: everything outside is passed in.
 import { BACKUP_PREFIX, backupKeys, fieldNames, isRecord, parseFields, parseSaveNumber } from './backupReplay.ts';
 import type { BackupStorage, BoardFields, SaveNumber } from './backupReplay.ts';
-import type { BoardMeta, SaveStatus } from './types.ts';
+import { mergeBoard, removedRecords, sameContent, withoutDeleted } from './boardMerge.ts';
+import type { Tombstone } from './boardMerge.ts';
+import type { BoardContent } from './reconnectSync.ts';
+import type { BoardMeta, BoardType, SaveStatus } from './types.ts';
 
 export type { BackupStorage, BoardFields };
 
 /** A request body. One with `data` says which save of this page it is. */
-export type SavePayload = BoardFields & { save?: SaveNumber };
+export type SavePayload = BoardFields & { save?: SaveNumber; baseRev?: number };
+
+/** The board after a save, and the version the save itself produced, now or when first received. */
+export type SavedBoard = BoardMeta & { savedRev?: number };
 
 export type BoardSaveDeps = {
   /** Identifies this browser tab; every tab has its own backups. */
   tabId: string;
   /** Resolves only when the server has confirmed the save. */
-  send: (boardId: string, payload: SavePayload, options?: { keepalive: boolean }) => Promise<BoardMeta>;
+  send: (boardId: string, payload: SavePayload, options?: { keepalive: boolean }) => Promise<SavedBoard>;
   /** True when the browser has taken the body over. */
   beacon: (boardId: string, body: string) => boolean;
   storage: BackupStorage;
@@ -28,10 +34,20 @@ export type BoardSaveDeps = {
   holds?: (boardId: string) => boolean;
   /** The board was deleted elsewhere. */
   onDeleted?: (boardId: string) => void;
+  /** The content of the board an editor shows, if one does. */
+  content?: (boardId: string) => BoardContent | null;
+  /** The server has content newer than what this window saved: it is to be read. */
+  behind?: (boardId: string, contentRev: number) => void;
 };
 
+/** What the user changed: the ids, and of those the deleted ones. */
+export type BoardEdit = { ids: readonly string[]; deleted: readonly Tombstone[] };
+
+/** The server's record of a board, as much as merging it needs. */
+export type ServerRecord = ServerTimes & { type?: BoardType; data?: unknown; recentSaves?: SaveNumber[] };
+
 /** The server's content as this page last loaded, saved or applied it. */
-export type SeenContent = { data: unknown; contentUpdatedAt: number };
+export type SeenContent = { data: unknown; contentUpdatedAt: number; contentRev?: number };
 
 const SAVE_DELAY_MS = 750;
 // Browsers allow about 64 KiB for beacons and for requests kept alive.
@@ -44,13 +60,21 @@ const BACKUP_FAILED = '改动太大，无法在本机备份，请等保存完成
 const LARGE_CONTENT_CHARS = 4_000_000;
 const LARGE_CONTENT = '画板较大，请等保存完成再关闭';
 const DELETED_ELSEWHERE = '画板已在别处被删除，修改不会保存';
+// A save refused because the server has newer content is merged and sent again this often in
+// a row; after that it waits, a random moment longer so that windows do not stay in step.
+const CONFLICT_RETRIES = 3;
+const CONFLICT_WAIT_MS = 2000;
+const CONFLICT_SPREAD_MS = 1000;
+// Saves sent without a confirmation that are remembered, the newest ones.
+const REMEMBERED_SAVES = 4;
 
 // The server's times of a record: of the whole of it, and of its content alone.
-type ServerTimes = { updatedAt: number; contentUpdatedAt?: number };
+type ServerTimes = { updatedAt: number; contentUpdatedAt?: number; contentRev?: number };
 type Backup = {
   savedAt: number;
   baseUpdatedAt: number;
   baseContentUpdatedAt: number;
+  baseRev?: number;
   payload: BoardFields;
   /** The number of the content in `payload`. */
   save?: SaveNumber;
@@ -70,7 +94,8 @@ function readBackup(storage: BackupStorage, key: string): Backup | null {
       typeof value.baseContentUpdatedAt === 'number' ? value.baseContentUpdatedAt : baseUpdatedAt;
     const payload = parseFields(value.payload);
     const save = parseSaveNumber(value.save);
-    return { savedAt: value.savedAt, baseUpdatedAt, baseContentUpdatedAt, payload, save };
+    const baseRev = typeof value.baseRev === 'number' ? value.baseRev : undefined;
+    return { savedAt: value.savedAt, baseUpdatedAt, baseContentUpdatedAt, baseRev, payload, save };
   } catch {
     // Storage is unavailable or the entry is damaged: nothing can be restored from it.
     return null;
@@ -103,6 +128,10 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   // The server's times that the unsaved changes are based on.
   let baseUpdatedAt = 0;
   let baseContentUpdatedAt = 0;
+  // The version of the content they are based on, once the server has told it.
+  let baseRev: number | undefined;
+  // Saves refused in a row.
+  let conflicts = 0;
   const backupKey = `${BACKUP_PREFIX}${boardId}:${deps.tabId}`;
   let version = 0;
   const versions: Versions = {};
@@ -122,6 +151,15 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   let owesBackupNotice = false;
   let discarded = false;
   let seen: SeenContent | undefined;
+  // Content sent, by PUT or beacon, that the server may have without having said so.
+  let unanswered: { seq: number; data: unknown }[] = [];
+  // What the user deleted since the board was opened.
+  const tombstones = new Map<string, Tombstone>();
+  // What the user changed and the server has not confirmed, each with the version of the
+  // content that first holds the change.
+  const edited = new Map<string, number>();
+  // Content merged while no editor showed the board: an editor being opened has to show it.
+  let mergedUnseen: unknown;
   // This page is deleting the board: what it hears of that is its own doing.
   let deleting = false;
   function covers(sent: Versions, held: Versions, name: Field): boolean {
@@ -158,7 +196,40 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
 
   /** `fields` as sent; `sentVersions` tells which content they hold, by default the newest. */
   function numberedPayload(fields: BoardFields, sentVersions: Versions = versions): SavePayload {
-    return fields.data === undefined ? fields : { ...fields, save: numberOf(sentVersions.data ?? 0) };
+    if (fields.data === undefined) return fields;
+    const payload: SavePayload = { ...fields, save: numberOf(sentVersions.data ?? 0) };
+    if (baseRev !== undefined) payload.baseRev = baseRev;
+    return payload;
+  }
+
+  function remember({ save, data }: SavePayload) {
+    if (!save) return;
+    const others = unanswered.filter((sent) => sent.seq !== save.seq);
+    unanswered = [...others, { seq: save.seq, data }].slice(-REMEMBERED_SAVES);
+  }
+
+  /**
+   * The content both this window and `record` come from: what an unanswered save of this
+   * window sent, if the record has it, else what was last seen.
+   */
+  function commonBase(record: ServerRecord): unknown {
+    const arrived = unanswered.filter(({ seq }) =>
+      record.recentSaves?.some((last) => last.session === session && last.seq === seq)
+    );
+    if (arrived.length === 0) return seen?.data;
+    const latest = arrived.reduce((a, b) => (b.seq > a.seq ? b : a));
+    unanswered = unanswered.filter(({ seq }) => seq > latest.seq);
+    accepted(latest.data);
+    return latest.data;
+  }
+
+  /**
+   * The server took `data`, made from the content last seen. A tldraw record that it had and
+   * `data` does not is deleted there now: if it turns up again, another window has kept a
+   * change of it. One the server never had stays hidden.
+   */
+  function accepted(data: unknown) {
+    for (const id of removedRecords(seen?.data, data)) tombstones.delete(id);
   }
 
   function rebase({ updatedAt, contentUpdatedAt = updatedAt }: ServerTimes) {
@@ -166,8 +237,87 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     baseContentUpdatedAt = contentUpdatedAt;
   }
 
-  function see(data: unknown, { updatedAt, contentUpdatedAt = updatedAt }: ServerTimes) {
-    seen = { data, contentUpdatedAt };
+  /** `record` holds the content the next save is made from. */
+  function see(data: unknown, { updatedAt, contentUpdatedAt = updatedAt, contentRev }: ServerTimes) {
+    seen = { data, contentUpdatedAt, contentRev };
+    baseRev = contentRev;
+  }
+
+  /**
+   * Takes the server's newer record into this window: shows its content, merged with what is
+   * unsaved, and bases later saves on it. What the server does not have yet is pending after
+   * this; the caller sends it.
+   */
+  function merge(record: ServerRecord, content: BoardContent | null, isTv: boolean) {
+    // A change the editor has not reported yet is unsaved too, and would be replaced.
+    content?.report?.();
+    const unsaved = !isTv && unconfirmed()?.data !== undefined;
+    const base = commonBase(record);
+    rebase(record);
+    see(record.data, record);
+    if (record.data === null || record.data === undefined) return;
+    const theirs = content ? content.normalize(record.data) : record.data;
+    const type = record.type ?? 'tldraw';
+    const common = content ? content.normalize(base) : base;
+    const local = content ? content.read().data : pending?.data;
+    const deleted = isTv ? [] : [...tombstones.values(), ...(content?.deleted?.() ?? [])];
+    // Without unsaved changes this window takes the server's, less what it has deleted.
+    const kept = unsaved || local === undefined ? theirs : withoutDeleted(type, theirs, deleted, common, local);
+    if (!unsaved && kept === theirs) {
+      content?.apply(theirs);
+      return;
+    }
+    const merged = unsaved ? mergeBoard(type, common, local, theirs, deleted) : kept;
+    const shown = content ? content.apply(merged) : { ...pending, data: merged };
+    if (!content) mergedUnseen = merged;
+    // Saving what the server has already would set the windows saving back and forth.
+    if (sameContent(type, shown.data, theirs)) drop();
+    else add({ data: shown.data, pageCount: shown.pageCount, itemCount: shown.itemCount });
+  }
+
+  /** Gives up the content waiting to be sent, and its backup: the server has it. */
+  function drop() {
+    const { data, pageCount, itemCount, ...rest } = pending ?? {};
+    pending = fieldNames(rest).length > 0 ? rest : null;
+    clearBackup({ data: versions.data, pageCount: versions.pageCount, itemCount: versions.itemCount });
+    settle(versions.data ?? 0);
+    if (pending || inflight) return;
+    clearTimer();
+    setStatus('saved');
+  }
+
+  /** The server has the content up to this version. */
+  function settle(dataVersion: number) {
+    for (const [id, changed] of edited) if (changed <= dataVersion) edited.delete(id);
+  }
+
+  /** The server has confirmed a save of `data`. */
+  function confirmed(data: unknown, meta: SavedBoard) {
+    const { savedRev, contentRev } = meta;
+    if (savedRev === contentRev) {
+      rebase(meta);
+      see(data, meta);
+      return;
+    }
+    // Saved again since, by another window: `meta` describes that content, not this one. The
+    // next save is made from the version this one produced, and without it from the old one.
+    if (savedRev !== undefined) {
+      seen = { data, contentUpdatedAt: seen?.contentUpdatedAt ?? 0, contentRev: savedRev };
+      baseRev = savedRev;
+    }
+    if (contentRev !== undefined) deps.behind?.(boardId, contentRev);
+  }
+
+  /** Writes the backup and tries again in a while. */
+  function retryLater() {
+    conflicts = 0;
+    writeBackup();
+    setStatus('error');
+    clearTimer();
+    timer = deps.setTimer(() => {
+      timer = null;
+      void flush();
+    }, CONFLICT_WAIT_MS + Math.random() * CONFLICT_SPREAD_MS);
   }
 
   function held(fields: BoardFields): boolean {
@@ -220,6 +370,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         savedAt: keepsOld ? old.savedAt : deps.now(),
         baseUpdatedAt: keepsOld ? old.baseUpdatedAt : baseUpdatedAt,
         baseContentUpdatedAt: keepsOld ? old.baseContentUpdatedAt : baseContentUpdatedAt,
+        baseRev: keepsOld ? old.baseRev : baseRev,
         payload: { ...old?.payload, ...payload },
         save: payload.data === undefined ? old?.save : numberOf(versions.data ?? 0),
       };
@@ -246,7 +397,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       if (covers(sent, backedUp, name)) delete rest[name];
     }
     // Newer content than the content just confirmed is now based on that.
-    const base = sent.data === undefined ? {} : { baseUpdatedAt, baseContentUpdatedAt };
+    const base = sent.data === undefined ? {} : { baseUpdatedAt, baseContentUpdatedAt, baseRev };
     // The number goes with the content.
     const save = rest.data === undefined ? undefined : backup.save;
     try {
@@ -302,12 +453,20 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       setStatus('saving');
       tellIfLarge(request.fields.data);
       try {
-        const payload = numberedPayload(request.fields, request.versions);
+        const payload: SavePayload = numberedPayload(request.fields, request.versions);
+        remember(payload);
         const keepalive = !deps.isVisible() && fitsUnload(JSON.stringify(payload));
         const meta = await deps.send(boardId, payload, { keepalive });
         if (discarded) return true;
-        rebase(meta);
-        if (request.fields.data !== undefined) see(request.fields.data, meta);
+        conflicts = 0;
+        const answered = payload.save?.seq ?? 0;
+        unanswered = unanswered.filter(({ seq }) => seq > answered);
+        if (request.fields.data === undefined) rebase(meta);
+        else {
+          settle(request.versions.data ?? 0);
+          accepted(request.fields.data);
+          confirmed(request.fields.data, meta);
+        }
         clearBackup(request.versions);
         deps.onSaved(meta);
       } catch (error) {
@@ -316,6 +475,21 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         if (isRecord(error) && error.status === 404 && !deleting) {
           deleted();
           return false;
+        }
+        if (isRecord(error) && error.status === 409 && isRecord(error.board)) {
+          inflight = null;
+          if (conflicts === CONFLICT_RETRIES) {
+            retryLater();
+            return false;
+          }
+          conflicts += 1;
+          await deps.content?.(boardId)?.whenIdle();
+          if (discarded) return true;
+          // The server answered with its record of the board. A newer one may have been read
+          // meanwhile: then the save is just sent again.
+          const board = error.board as ServerRecord;
+          if ((board.contentRev ?? 0) >= (baseRev ?? 0)) merge(board, deps.content?.(boardId) ?? null, false);
+          continue;
         }
         writeBackup();
         setStatus('error');
@@ -339,20 +513,35 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     return running ?? Promise.resolve(true);
   }
 
+  /** Sends what is pending once the user has stopped for a moment. */
+  function schedule() {
+    clearTimer();
+    timer = deps.setTimer(() => {
+      timer = null;
+      void flush();
+    }, SAVE_DELAY_MS);
+    setStatus('saving');
+  }
+
   return {
-    change(fields: BoardFields): void {
+    change(fields: BoardFields, edit?: BoardEdit): void {
       if (discarded) return;
+      // What is changed and not deleted is there again.
+      for (const id of edit?.ids ?? []) tombstones.delete(id);
+      for (const tombstone of edit?.deleted ?? []) tombstones.set(tombstone.id, tombstone);
       add(fields);
+      for (const id of edit?.ids ?? []) edited.set(id, version);
       // A hidden page may be shut down before the timer runs.
       if (!deps.isVisible()) writeBackup();
-      clearTimer();
-      timer = deps.setTimer(() => {
-        timer = null;
-        void flush();
-      }, SAVE_DELAY_MS);
-      setStatus('saving');
+      schedule();
     },
     flush,
+    /** The ids of what the user changed and the server has not confirmed. */
+    unsaved: (): ReadonlySet<string> => new Set(edited.keys()),
+    /** Another window has these now, so they are not deleted any more. */
+    restored(ids: readonly string[]): void {
+      for (const id of ids) tombstones.delete(id);
+    },
     /** The user is back or the network is: tells what is owed, and sends what is unsaved. */
     resume(): void {
       if (discarded) return;
@@ -376,6 +565,8 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       session = newSession();
       seq = 0;
       numbered = null;
+      unanswered = [];
+      tombstones.clear();
       toldBackupFailed = false;
       toldLarge = false;
       owesBackupNotice = false;
@@ -387,11 +578,14 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       writeBackup();
       // The backup is left to a replay, which compares it with the server's content.
       if (held(payload)) return;
-      const body = JSON.stringify(numberedPayload(payload));
+      const sent = numberedPayload(payload);
+      const body = JSON.stringify(sent);
       // An accepted beacon confirms nothing: the changes stay unsaved, to be sent again
       // if the page comes back.
-      if (fitsUnload(body) && deps.beacon(boardId, body)) clearTimer();
-      else void flush();
+      if (fitsUnload(body) && deps.beacon(boardId, body)) {
+        remember(sent);
+        clearTimer();
+      } else void flush();
     },
     status: (): SaveStatus => status,
     unconfirmed,
@@ -402,12 +596,23 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       // A list entry has no content.
       if (record.data !== undefined) see(record.data, record);
     },
-    /** The server's content now shown, merged into the unsaved changes if there are some. */
-    adopt(record: ServerTimes & { data?: unknown }): void {
-      rebase(record);
-      see(record.data, record);
+    /** The server's newer content, read for the editor: shown, merged, and saved if need be. */
+    receive(record: ServerRecord, content: BoardContent, isTv: boolean): void {
+      const before = version;
+      merge(record, content, isTv);
+      if (version !== before) schedule();
     },
     seen: (): SeenContent | undefined => seen,
+    /** What was merged without an editor since the last call. */
+    takeMerged(): unknown {
+      const merged = mergedUnseen;
+      mergedUnseen = undefined;
+      return merged;
+    },
+    /** The version of the content later saves are based on. */
+    rev: (): number | undefined => baseRev,
+    /** Resolves once no request is under way. */
+    settled: (): Promise<unknown> => running ?? Promise.resolve(),
     deleted,
     /** This page is about to delete the board, or has failed to. */
     deleting(now: boolean): void {
@@ -473,8 +678,10 @@ export function createBoardSaves(deps: BoardSaveDeps) {
         save.reopened();
         // What the record may be missing stays shown, even once a retry has confirmed it.
         const held = save.unconfirmed();
+        save.takeMerged();
         await save.flush();
-        return { ...record, ...held, ...save.unconfirmed() };
+        const merged = save.takeMerged();
+        return { ...record, ...held, ...(merged !== undefined && { data: merged }), ...save.unconfirmed() };
       };
       if (!replay) return load();
       const turn = (replays.get(boardId) ?? Promise.resolve()).then(load);

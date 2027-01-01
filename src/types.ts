@@ -8,6 +8,8 @@ export interface BoardMeta {
   updatedAt: number;
   /** When `data` last changed; a save of only the title or the grid leaves it. */
   contentUpdatedAt?: number;
+  /** The version of `data`; older servers do not say. */
+  contentRev?: number;
   pageCount: number;
   itemCount: number;
   gridEnabled: boolean;

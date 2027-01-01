@@ -13,7 +13,7 @@ import {
   type RenderedPdfPage,
 } from './api';
 import { boardReplay, connectBoardPage } from './boardPageEvents';
-import { createBoardSaves } from './boardSave';
+import { createBoardSaves, type BoardEdit } from './boardSave';
 import { createReconnectSync, type BoardContent, type RegisterContent } from './reconnectSync';
 import { flushLibrary } from './librarySync';
 import { claimTabId } from './tabId';
@@ -95,13 +95,6 @@ export function App() {
   const isTvRef = useRef(routeMode === 'tv');
   isTvRef.current = routeMode === 'tv';
 
-  const registerContent = useCallback<RegisterContent>((boardId, type, content) => {
-    contentRef.current = { boardId, type, content };
-    return () => {
-      if (contentRef.current?.content === content) contentRef.current = null;
-    };
-  }, []);
-
   const [{ saves, reconnect }] = useState(() => {
     const saves = createBoardSaves({
       holds: (boardId) => reconnect.holds(boardId),
@@ -115,6 +108,10 @@ export function App() {
       isVisible: () => document.visibilityState === 'visible',
       notify: showToast,
       onDeleted: (boardId) => realtime.drop(boardId),
+      // A TV only shows the board: nothing of it is merged.
+      content: (boardId) =>
+        !isTvRef.current && contentRef.current?.boardId === boardId ? contentRef.current.content : null,
+      behind: (boardId, contentRev) => reconnect.saved(boardId, contentRev),
       onStatus: (boardId, status) => {
         if (boardId === activeBoardIdRef.current) showSaveStatus(status);
       },
@@ -129,6 +126,23 @@ export function App() {
     });
     return { saves, reconnect };
   });
+
+  const registerContent = useCallback<RegisterContent>(
+    (boardId, type, content) => {
+      contentRef.current = { boardId, type, content };
+      reconnect.shown(boardId);
+      return () => {
+        if (contentRef.current?.content === content) contentRef.current = null;
+      };
+    },
+    [reconnect]
+  );
+
+  // Asked by the editors before they apply a live message.
+  const unsavedIds = useCallback(
+    (boardId: string, arriving?: readonly string[]) => reconnect.unsaved(boardId, arriving),
+    [reconnect]
+  );
 
   useEffect(() => {
     const unsubscribe = realtime.onStatus(reconnect.status);
@@ -227,6 +241,8 @@ export function App() {
         }
       } else if (msg.type === 'stage-change') {
         setTvStageBoardId(msg.boardId || null);
+      } else if (msg.type === 'board-saved' && typeof msg.boardId === 'string' && typeof msg.contentRev === 'number') {
+        reconnect.saved(msg.boardId, msg.contentRev);
       } else if (msg.type === 'board-deleted' && typeof msg.boardId === 'string') {
         // A TV saves nothing, so it has nothing to stop.
         if (!isTvRef.current) saves.board(msg.boardId).deleted();
@@ -241,7 +257,7 @@ export function App() {
       unsubStatus();
       unsubMsg();
     };
-  }, [effectiveBoardId, saves]);
+  }, [effectiveBoardId, saves, reconnect]);
 
   useEffect(() => {
     if (!effectiveBoardId) {
@@ -293,9 +309,9 @@ export function App() {
   useEffect(() => connectBoardPage({ window, document, saves }), [saves]);
 
   const handleSnapshotChange = useCallback(
-    (boardId: string, data: unknown, pageCount: number, itemCount: number) => {
+    (boardId: string, data: unknown, pageCount: number, itemCount: number, edit?: BoardEdit) => {
       if (routeMode === 'tv') return;
-      saves.board(boardId).change({ data, pageCount, itemCount });
+      saves.board(boardId).change({ data, pageCount, itemCount }, edit);
     },
     [routeMode, saves]
   );
@@ -411,8 +427,9 @@ export function App() {
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
                   registerContent={registerContent}
-                  onChangeSnapshot={(data, pageCount, itemCount) =>
-                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                  unsavedIds={unsavedIds}
+                  onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                   }
                 />
               ) : (
@@ -424,8 +441,9 @@ export function App() {
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
                   registerContent={registerContent}
-                  onChangeSnapshot={(data, pageCount, itemCount) =>
-                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                  unsavedIds={unsavedIds}
+                  onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                   }
                 />
               )}
@@ -642,8 +660,9 @@ export function App() {
                 gridEnabled={gridEnabled}
                 onAutoActivatePen={handleAutoActivatePen}
                 registerContent={registerContent}
-                onChangeSnapshot={(data, pageCount, itemCount) =>
-                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                unsavedIds={unsavedIds}
+                onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                 }
                 registerPdfInserter={(fn) => {
                   pdfInserterRef.current = fn;
@@ -661,8 +680,9 @@ export function App() {
                 onToast={showToast}
                 onAutoActivatePen={handleAutoActivatePen}
                 registerContent={registerContent}
-                onChangeSnapshot={(data, pageCount, itemCount) =>
-                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                unsavedIds={unsavedIds}
+                onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                 }
                 registerPdfInserter={(fn) => {
                   pdfInserterRef.current = fn;

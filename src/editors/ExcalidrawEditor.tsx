@@ -7,7 +7,9 @@ import {
   type RenderedPdfPage,
 } from '../api';
 import { createLibrarySync } from '../librarySync';
+import { applyElements, BACKGROUND_ID, createEditTracker, elementsInHand } from '../liveApply';
 import { createPointerIdle } from '../pointerIdle';
+import type { BoardEdit } from '../boardSave';
 import type { RegisterContent } from '../reconnectSync';
 import { compactScene, createSceneBroadcast, sceneFingerprint, type Scene } from '../sceneBroadcast';
 import { realtime } from '../realtime';
@@ -24,9 +26,11 @@ interface ExcalidrawEditorProps {
   onCloseLibraryModal?: () => void;
   onToast?: (msg: string) => void;
   onAutoActivatePen: () => void;
-  onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number) => void;
+  onChangeSnapshot: (snapshot: any, pageCount: number, itemCount: number, edit?: BoardEdit) => void;
   registerPdfInserter?: (fn: ((pages: RenderedPdfPage[], fileName: string) => Promise<void>) | null) => void;
   registerContent: RegisterContent;
+  /** See `unsaved` of the reconnect sync. */
+  unsavedIds: (boardId: string, arriving?: readonly string[]) => ReadonlySet<string> | null;
 }
 
 const DEFAULT_BACKGROUND = '#FFFFFF';
@@ -48,9 +52,15 @@ function readScene(api: any): Scene<any, any> {
   );
 }
 
+/** The scene with its deleted elements, as the other windows are sent it. */
+function withDeleted(scene: Scene<any, any>, elements: readonly any[]): Scene<any, any> {
+  return { ...scene, elements };
+}
+
 /** A scene as it is saved. */
 function snapshotOf({ elements, files, background }: Scene<any, any>) {
-  const data = { elements, appState: { viewBackgroundColor: background }, files };
+  // Copies: Excalidraw changes its elements in place, and what was saved must stay as it was.
+  const data = { elements: elements.map((element) => ({ ...element })), appState: { viewBackgroundColor: background }, files };
   return { data, pageCount: 1, itemCount: elements.length };
 }
 
@@ -78,11 +88,13 @@ export default function ExcalidrawEditor({
   onChangeSnapshot,
   registerPdfInserter,
   registerContent,
+  unsavedIds,
 }: ExcalidrawEditorProps) {
   const apiRef = useRef<any>(null);
   const [apiReady, setApiReady] = useState(false);
   // The content last saved or taken from elsewhere.
   const savedFingerprintRef = useRef<string>('');
+  const trackerRef = useRef(createEditTracker([], DEFAULT_BACKGROUND));
   const broadcastRef = useRef<ReturnType<typeof createSceneBroadcast<any, any>> | null>(null);
   const mountedReadyRef = useRef(false);
   const applyingRef = useRef(false);
@@ -270,11 +282,18 @@ export default function ExcalidrawEditor({
       applyingRef.current = true;
       try {
         if (Object.keys(files).length > 0) api.addFiles(Object.values(files));
+        // Deleted elements stay marked: they are what keeps them deleted in a merge.
+        const given = new Set(elements.map((element) => element.id));
+        const all = [
+          ...elements,
+          ...api.getSceneElementsIncludingDeleted().filter((el: any) => el.isDeleted && !given.has(el.id)),
+        ];
         // The view and the selection are not part of the update, so they stay as they are.
-        api.updateScene({ elements, appState: background ? { viewBackgroundColor: background } : {} });
-        if (isTvViewer && elements.length > 0) {
+        api.updateScene({ elements: all, appState: background ? { viewBackgroundColor: background } : {} });
+        const visible = all.filter((el: any) => !el.isDeleted);
+        if (isTvViewer && visible.length > 0) {
           // Always keep 100% of drawn elements cleanly framed inside 16:9 TV Bro without edge clipping!
-          api.scrollToContent?.(elements, { fitToViewport: true, viewportZoomFactor: 0.92 });
+          api.scrollToContent?.(visible, { fitToViewport: true, viewportZoomFactor: 0.92 });
         }
         const shown = compactScene<any, any>(
           api.getSceneElements(),
@@ -282,7 +301,9 @@ export default function ExcalidrawEditor({
           background ?? (api.getAppState().viewBackgroundColor || DEFAULT_BACKGROUND)
         );
         savedFingerprintRef.current = sceneFingerprint(shown);
-        broadcastRef.current?.applied(shown);
+        const marked = api.getSceneElementsIncludingDeleted();
+        trackerRef.current.applied(marked, shown.background);
+        broadcastRef.current?.applied(withDeleted(shown, marked));
         return shown;
       } finally {
         applyingRef.current = false;
@@ -298,7 +319,7 @@ export default function ExcalidrawEditor({
     if (!apiReady || !api || isTvViewer) return;
     const broadcast = createSceneBroadcast<any, any>({
       initial: sceneOfData(initialData),
-      read: () => readScene(api),
+      read: () => withDeleted(readScene(api), api.getSceneElementsIncludingDeleted()),
       send: ({ elements, files, background }) =>
         realtime.send({
           type: 'excalidraw-sync',
@@ -331,21 +352,65 @@ export default function ExcalidrawEditor({
   useEffect(() => {
     const api = apiRef.current;
     if (!apiReady || !api) return;
-    const pointers = createPointerIdle(window, (run) => window.setTimeout(run, 50));
+    const pointers = createPointerIdle(
+      window,
+      (run) => window.setTimeout(run, 50),
+      () => elementsInHand(api.getAppState()).length > 0
+    );
     const unregister = registerContent(boardId, 'excalidraw', {
       read: () => snapshotOf(readScene(api)),
+      report: () => handleChangeRef.current(api.getSceneElementsIncludingDeleted(), api.getAppState(), api.getFiles()),
       apply: (data) => {
         const { elements, files, background } = sceneOfData(data);
-        return snapshotOf(showScene(api, elements, files, background));
+        // Copies: the saved content they come from is kept as the base of the next merge.
+        const copies = elements.map((element) => ({ ...element }));
+        return snapshotOf(showScene(api, copies, files, background));
       },
       normalize: (data) => data,
       whenIdle: pointers.whenIdle,
+      deleted: () => api.getSceneElementsIncludingDeleted().filter((el: any) => el.isDeleted),
     });
     return () => {
       unregister();
       pointers.dispose();
     };
   }, [apiReady, boardId, registerContent, showScene]);
+
+  const handleChange = useCallback(
+    (elements: readonly any[], appState: any, files: any) => {
+      if (!mountedReadyRef.current || isTvViewer || applyingRef.current) return;
+      const scene = compactScene<any, any>(elements, files, appState?.viewBackgroundColor || DEFAULT_BACKGROUND);
+      broadcastRef.current?.changed(withDeleted(scene, elements));
+
+      const fingerprint = sceneFingerprint(scene);
+      if (fingerprint === savedFingerprintRef.current) return;
+      savedFingerprintRef.current = fingerprint;
+
+      const { data, pageCount, itemCount } = snapshotOf(scene);
+      onChangeSnapshot(data, pageCount, itemCount, trackerRef.current.edited(elements, scene.background));
+    },
+    [isTvViewer, onChangeSnapshot]
+  );
+  // Read through a ref so that a new callback does not resubscribe to live messages.
+  const handleChangeRef = useRef(handleChange);
+  handleChangeRef.current = handleChange;
+
+  // Takes another window's scene, element by element, leaving what is unsaved here alone.
+  const receiveLive = useCallback(
+    (api: any, msg: any) => {
+      // A change Excalidraw has not reported yet counts as unsaved too.
+      handleChangeRef.current(api.getSceneElementsIncludingDeleted(), api.getAppState(), api.getFiles());
+      const unsaved = unsavedIds(boardId);
+      if (!unsaved) return;
+      // Nor is what the user is drawing or editing this moment replaced.
+      const held = new Set(unsaved);
+      for (const element of elementsInHand(api.getAppState())) held.add(element.id);
+      const elements = applyElements<any>(api.getSceneElementsIncludingDeleted(), msg.elements || [], held);
+      const background = held.has(BACKGROUND_ID) ? undefined : msg.appState?.viewBackgroundColor;
+      showScene(api, elements, msg.files || {}, background);
+    },
+    [boardId, unsavedIds, showScene]
+  );
 
   // Receive remote Excalidraw scene, auto-fit on TV, & library updates
   useEffect(() => {
@@ -361,13 +426,13 @@ export default function ExcalidrawEditor({
       if (msg.boardId !== boardId) return;
 
       if (msg.type === 'excalidraw-sync') {
-        showScene(api, msg.elements || [], msg.files || {}, msg.appState?.viewBackgroundColor);
+        receiveLive(api, msg);
       } else if (msg.type === 'board-meta' && typeof msg.gridEnabled === 'boolean') {
         api.updateScene({ appState: { gridSize: msg.gridEnabled ? 20 : null } });
       }
     });
     return unsub;
-  }, [boardId, isTvViewer, showScene]);
+  }, [boardId, isTvViewer, receiveLive]);
 
   useEffect(() => {
     if (isTvViewer) return;
@@ -423,6 +488,7 @@ export default function ExcalidrawEditor({
     const savedBg = initialData?.appState?.viewBackgroundColor || DEFAULT_BACKGROUND;
 
     savedFingerprintRef.current = sceneFingerprint(sceneOfData(initialData));
+    trackerRef.current = createEditTracker(savedElements, savedBg);
 
     return {
       elements: savedElements,
@@ -447,22 +513,6 @@ export default function ExcalidrawEditor({
       if (!isTvViewer) librarySyncRef.current?.onChange(items);
     },
     [isTvViewer]
-  );
-
-  const handleChange = useCallback(
-    (elements: readonly any[], appState: any, files: any) => {
-      if (!mountedReadyRef.current || isTvViewer || applyingRef.current) return;
-      const scene = compactScene<any, any>(elements, files, appState?.viewBackgroundColor || DEFAULT_BACKGROUND);
-      broadcastRef.current?.changed(scene);
-
-      const fingerprint = sceneFingerprint(scene);
-      if (fingerprint === savedFingerprintRef.current) return;
-      savedFingerprintRef.current = fingerprint;
-
-      const { data, pageCount, itemCount } = snapshotOf(scene);
-      onChangeSnapshot(data, pageCount, itemCount);
-    },
-    [isTvViewer, onChangeSnapshot]
   );
 
   return (
