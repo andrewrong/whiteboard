@@ -27,7 +27,7 @@ test('a numbered content save records the highest number of its source in the bo
   assert.equal((await put(id, { data: { n: 1 }, save: save('tab-a', 3) })).status, 200);
   assert.equal((await beacon(id, { data: { n: 2 }, save: save('tab-a', 5) })).status, 204);
 
-  const expected = [{ session: 'tab-a', seq: 5, rev: 2 }];
+  const expected = [{ session: 'tab-a', seq: 5, rev: 2, since: 1 }];
   assert.deepEqual((await stored(id)).recentSaves, expected);
   assert.deepEqual(JSON.parse((await send('GET', `/api/boards/${id}`)).body).recentSaves, expected);
   const list = JSON.parse((await send('GET', '/api/boards')).body).boards;

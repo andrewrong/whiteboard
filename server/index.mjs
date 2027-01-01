@@ -151,12 +151,30 @@ const maxSaveSources = 20;
 
 // `recentSaves` in a board file holds the highest save number of each source and the version
 // that save produced, as a list so that any session name works and the order of use is kept
-// (least recently used first). A repeated or late save keeps the entry it found.
+// (least recently used first). A repeated or late save keeps the entry it found. Where the
+// versions just before `rev` are from the same source too, `since` is the first of them.
 function recordSave(recentSaves, { session, seq }, rev) {
   const previous = recentSaves.find((entry) => entry.session === session);
   const others = recentSaves.filter((entry) => entry !== previous);
-  const latest = previous && previous.seq >= seq ? previous : { session, seq, rev };
+  let latest = previous;
+  if (!previous || previous.seq < seq) {
+    const continues = previous?.rev === rev - 1;
+    latest = { session, seq, rev, ...(continues && { since: previous.since ?? previous.rev }) };
+  }
   return [...others, latest].slice(-maxSaveSources);
+}
+
+// True when every version after `baseRev`, up to the current one, was saved by `session`.
+function onlyOwnSavesSince(recentSaves, session, baseRev, currentRev) {
+  const own = recentSaves.find((entry) => entry.session === session);
+  return baseRev < currentRev && own?.rev === currentRev && (own.since ?? own.rev) <= baseRev + 1;
+}
+
+// A save conflicts when it was made from another version than the current one, unless all
+// that happened since is the sender's own.
+function hasConflict(recentSaves, { data, baseRev, save }, currentRev) {
+  if (data === undefined || baseRev === undefined || baseRev === currentRev) return false;
+  return !(save && onlyOwnSavesSince(recentSaves, save.session, baseRev, currentRev));
 }
 
 // The version that an already received save produced. Only the latest save of a source can
@@ -618,7 +636,7 @@ async function applyBoardUpdate(id, payload) {
 
   // Checked after `stale`: a save that was already received must not be refused because its
   // own write moved the version. A refused save writes nothing at all.
-  if (!stale && payload.data !== undefined && payload.baseRev !== undefined && payload.baseRev !== contentRevOf(existing)) {
+  if (!stale && hasConflict(recentSaves, payload, contentRevOf(existing))) {
     return { conflict: toRecord(existing) };
   }
 
