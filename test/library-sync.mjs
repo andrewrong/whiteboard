@@ -5,8 +5,9 @@ import { createLibrarySync } from '../src/librarySync.ts';
 
 export const item = (id, label = id) => ({ id, label });
 
-export function setup(t, { server = [], echo = 'during' } = {}) {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+export function setup(t, { server = [], echo = 'during', storage, tabId = 'tab-a', sharedClock = false } = {}) {
+  // A second editor of the same test runs on the clock of the first.
+  if (!sharedClock) t.mock.timers.enable({ apis: ['setTimeout'] });
   const world = { server, editor: [], saves: [], notices: [], reads: 0, readError: null, saveError: null, hold: null };
   const sync = createLibrarySync({
     fetchItems: async () => {
@@ -30,6 +31,7 @@ export function setup(t, { server = [], echo = 'during' } = {}) {
       else setImmediate(() => sync.onChange(reported));
     },
     notify: (message) => world.notices.push(message),
+    ...(storage && { backup: { storage, tabId } }),
   });
   // Lets pending promises finish, then fires the debounced save and lets that finish.
   const settle = async () => {

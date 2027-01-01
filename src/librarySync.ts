@@ -2,8 +2,12 @@
 // it may only do that after it has really taken in the server's list ("loaded"). Until
 // then a change first reads that list again and merges, so that nothing is lost.
 // No React or Excalidraw here: everything outside is passed in.
+import { createLibraryBackup } from './libraryBackup.ts';
+import type { LibraryBackupOptions, StoredChanges } from './libraryBackup.ts';
+import { applyChanges, changesFrom, combineChanges, entryKey, idOf } from './libraryEntries.ts';
+import type { LibraryEntry } from './libraryEntries.ts';
 
-export type LibraryEntry = { id?: string };
+export type { LibraryEntry };
 
 export type LibrarySyncDeps<T extends LibraryEntry> = {
   /** Rejects unless the server's list was really read. */
@@ -12,6 +16,8 @@ export type LibrarySyncDeps<T extends LibraryEntry> = {
   /** Replaces the editor's list with what `update` makes of its current one. */
   applyItems: (update: (current: readonly T[]) => readonly T[], options: ApplyOptions) => Promise<void>;
   notify: (message: string) => void;
+  /** Where unconfirmed changes are kept, so that closing the page does not lose them. */
+  backup?: LibraryBackupOptions;
 };
 
 export type ApplyOptions = { openMenu?: boolean };
@@ -19,19 +25,9 @@ export type ApplyOptions = { openMenu?: boolean };
 const SAVE_DELAY_MS = 400;
 // How long after an apply the editor's report of it is still expected.
 const ECHO_WINDOW_MS = 500;
-// Waits between reads while a change cannot be saved; the last one repeats.
+// Waits between tries while a change cannot be saved; the last one repeats.
 const RETRY_DELAYS_MS = [2000, 5000, 15000, 30000];
-
-type ElementStamp = { id?: unknown; version?: number; versionNonce?: number };
-
-// What makes two copies of an entry the same. The editor fills in defaults and reorders
-// keys when it takes an entry in, so elements count only by identity and version.
-function entryKey(entry: LibraryEntry): string {
-  const { elements, ...rest } = entry as LibraryEntry & { elements?: readonly ElementStamp[] };
-  const fields = Object.entries(rest).sort(([a], [b]) => (a < b ? -1 : 1));
-  const stamps = elements?.map((el) => [el.id, el.version ?? 1, el.versionNonce ?? 0]);
-  return JSON.stringify([fields, stamps]);
-}
+const NOT_BACKED_UP = '素材没有备份，请不要关闭页面';
 
 function listKey(items: readonly LibraryEntry[]): string {
   return JSON.stringify(items.map(entryKey));
@@ -42,7 +38,6 @@ function listKey(items: readonly LibraryEntry[]): string {
 // else follows the server, including its additions and deletions.
 function merge<T extends LibraryEntry>(base: readonly T[], current: readonly T[], server: readonly T[]): readonly T[] {
   if (listKey(current) === listKey(base)) return server;
-  const idOf = (entry: T) => entry.id || entryKey(entry);
   const before = new Map(base.map((entry) => [idOf(entry), entryKey(entry)]));
   const now = new Map(server.map((entry) => [idOf(entry), entry]));
   const here = new Set(current.map(idOf));
@@ -67,10 +62,16 @@ export async function flushLibrary(): Promise<void> {
   await openSync?.flush();
 }
 
+// Closed syncs that may still be retrying, until a new one takes over.
+const closedSyncs = new Set<{ handOver(): void }>();
+
 export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<T>) {
   let loaded = false;
   let everLoaded = false;
   let disposed = false;
+  // Set once a newer editor has taken over what this one had not saved.
+  let handedOver = false;
+  let backedUp = false;
   let warned = false;
   // The server's list as the editor last took it in or saved it.
   let base: readonly T[] = [];
@@ -86,30 +87,70 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
   let readAgain = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retries = 0;
+  let toldSaveFailed = false;
   // The list the editor was last known to hold, and lists it may still report that are not
   // news. It may report an applied list during the apply or later; neither is a user change.
   let shown = listKey([]);
   let echoes: { key: string }[] = [];
+  const backup = deps.backup ? createLibraryBackup<T>(deps.backup) : null;
+  let toldNotBackedUp = false;
+  // The list of the save in flight: the server may have it before it says so.
+  let sending: readonly T[] | null = null;
+  // What this tab left behind, until a loaded list has taken it in.
+  let left = backup?.readOwn() ?? null;
+  // Set once the backups have been put on a list from the server.
+  let replayed = false;
+  // Other tabs' backups that were taken in and that the server has not confirmed yet.
+  let taken: StoredChanges<T>[] = [];
+
+  function writeBackup() {
+    if (!backup) return;
+    const bases = sending === null ? [base] : [base, sending];
+    const unsaved = pending === null ? [] : [changesFrom(bases, pending)];
+    const changes = combineChanges([...unsaved, ...(left ? [left.changes] : [])]);
+    // Once closed, a newer editor may be using the key.
+    backedUp = backup.write(changes, { onlyOver: disposed });
+    if (backedUp) return;
+    if (toldNotBackedUp) return;
+    toldNotBackedUp = true;
+    deps.notify(NOT_BACKED_UP);
+  }
 
   /** Saves the pending list; resolves to false if that failed. No save may be in flight. */
   function save(): Promise<boolean> {
     const items = pending;
     if (items === null) return Promise.resolve(true);
     saves += 1;
+    sending = items;
+    const covered = taken;
     saving = (async () => {
       try {
         await deps.saveItems(items);
         base = items;
         if (pending === items) pending = null;
+        clearTaken(covered);
+        writeBackup();
+        retries = 0;
+        toldSaveFailed = false;
         return true;
       } catch {
-        deps.notify('Could not save the library');
+        // The server's list may have moved on, so it is read again before the next save.
+        loaded = false;
+        if (!toldSaveFailed && !toldNotBackedUp) deps.notify('Could not save the library');
+        toldSaveFailed = true;
+        retryLater();
         return false;
       } finally {
         saving = null;
+        sending = null;
       }
     })();
     return saving;
+  }
+
+  function clearTaken(covered: readonly StoredChanges<T>[]) {
+    for (const stored of covered) backup?.remove(stored);
+    taken = taken.filter((stored) => !covered.includes(stored));
   }
 
   async function saveFinished() {
@@ -125,11 +166,10 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
   function stopRetrying() {
     if (retryTimer !== null) clearTimeout(retryTimer);
     retryTimer = null;
-    retries = 0;
   }
 
   function retryLater() {
-    if (retryTimer !== null) return;
+    if (retryTimer !== null || handedOver || (disposed && !everLoaded)) return;
     const delay = RETRY_DELAYS_MS[Math.min(retries, RETRY_DELAYS_MS.length - 1)];
     retries += 1;
     retryTimer = setTimeout(() => {
@@ -141,7 +181,7 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
   // The editor is gone, so what it had not saved yet is merged and saved without it. An
   // editor that never took in the server's list saves nothing once it is closed.
   async function saveClosed(server: readonly T[]) {
-    if (!everLoaded || pending === null) return;
+    if (handedOver || !everLoaded || pending === null) return;
     pending = merge(base, pending, server);
     base = server;
     await saveFinished();
@@ -152,17 +192,25 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
   async function apply(server: readonly T[], stale: () => boolean, options: ApplyOptions = {}) {
     let next: readonly T[] = server;
     let editsBefore = edits;
+    let restored = server;
     const expected: { key: string }[] = [];
     const savesBefore = saves;
     await deps.applyItems((current) => {
       if (disposed) return current;
       editsBefore = edits;
-      next = merge(base, current, server);
+      if (backup && !replayed) {
+        // Read only now: one that has been cleared meanwhile must not come back.
+        taken = backup.readOthers();
+        const found = [...(left ? [left] : []), ...taken];
+        restored = applyChanges(server, combineChanges(found.map((stored) => stored.changes)));
+      }
+      next = merge(base, current, restored);
       const had = listKey(current);
       const key = listKey(next);
       // A change not reported yet is in `next` already; its late report must not replace it.
       if (had !== shown) expected.push({ key: had });
-      if (key !== had) expected.push({ key });
+      // While something is unsaved, even a report of the same list would pass for a change.
+      if (key !== had || pending !== null) expected.push({ key });
       echoes.push(...expected);
       shown = key;
       return next;
@@ -176,6 +224,8 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
     if (disposed) return saveClosed(server);
     loaded = true;
     everLoaded = true;
+    replayed = true;
+    left = null;
     warned = false;
     stopRetrying();
     // A save started in the meantime is newer than this list.
@@ -186,17 +236,27 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
       clearTimer();
       pending = unsaved ? next : null;
     }
+    if (pending === null) retries = 0;
+    // A list that needs no save already has what the backups held.
+    if (!unsaved) clearTaken(taken);
+    writeBackup();
     if (!unsaved) return;
     await saveFinished();
     if (!stale()) await save();
   }
 
+  // True while there are changes that only a read can get saved.
+  function waiting(): boolean {
+    if (pending !== null) return true;
+    return !replayed && backup !== null && (left !== null || backup.readOthers().length > 0);
+  }
+
   function readFailed() {
     loaded = false;
-    if (disposed) return;
-    if (pending !== null) retryLater();
-    if (warned) return;
+    if (disposed ? pending !== null : waiting()) retryLater();
+    if (disposed || warned) return;
     warned = true;
+    if (toldNotBackedUp) return;
     deps.notify('Could not load the library; your changes are not saved yet');
   }
 
@@ -296,6 +356,7 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
       shown = key;
       edits += 1;
       pending = items;
+      writeBackup();
       clearTimer();
       timer = setTimeout(() => {
         timer = null;
@@ -305,10 +366,24 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
 
     dispose(): void {
       disposed = true;
-      stopRetrying();
+      // What the server's list was read for is still saved after the editor is gone.
+      if (!everLoaded || (pending === null && !saving)) stopRetrying();
       if (openSync === sync) openSync = null;
+      closedSyncs.add(closed);
     },
   };
+  const closed = {
+    handOver() {
+      // What is not in the backup would be lost with the retries.
+      if (!backedUp) return;
+      handedOver = true;
+      stopRetrying();
+    },
+  };
+  if (backup) {
+    for (const other of closedSyncs) other.handOver();
+    closedSyncs.clear();
+  }
   openSync = sync;
   return sync;
 }

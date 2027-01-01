@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Excalidraw } from '@excalidraw/excalidraw';
 import {
+  backupStorage,
   fetchExcalidrawLibrary,
   importExcalidrawLibraryUrl,
   saveExcalidrawLibrary,
   type RenderedPdfPage,
 } from '../api';
 import { createLibrarySync } from '../librarySync';
+import { claimTabId } from '../tabId';
 import { applyElements, BACKGROUND_ID, createEditTracker, elementsInHand } from '../liveApply';
 import { createPointerIdle } from '../pointerIdle';
 import type { BoardEdit } from '../boardSave';
@@ -228,6 +230,7 @@ export default function ExcalidrawEditor({
         await api.updateLibrary({ libraryItems: update, merge: false, openLibraryMenu: openMenu });
       },
       notify: (message) => onToastRef.current?.(message),
+      backup: { storage: backupStorage, tabId: claimTabId() },
     });
     librarySyncRef.current = sync;
 
