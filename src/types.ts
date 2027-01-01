@@ -19,4 +19,4 @@ export interface BoardRecord extends BoardMeta {
   data: any;
 }
 
-export type SaveStatus = 'saved' | 'saving' | 'offline' | 'error';
+export type SaveStatus = 'saved' | 'saving' | 'offline' | 'error' | 'gone';

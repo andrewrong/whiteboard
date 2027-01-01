@@ -241,6 +241,30 @@ input:focus-visible {
   font-size: 0.9rem;
 }
 
+/* A board deleted elsewhere: the banner above its editor, and the screen in place of it. */
+.deleted-banner {
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 12px;
+  border-width: 0 0 1px;
+  border-radius: 0;
+  line-height: 1.5;
+}
+
+.deleted-banner > span {
+  flex: 1 1 220px;
+}
+
+.deleted-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.deleted-actions .btn {
+  justify-content: center;
+}
+
 .board-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -682,6 +706,13 @@ input:focus-visible {
   gap: 14px;
   color: var(--ink-secondary);
   font-size: 0.95rem;
+}
+
+.deleted-screen {
+  padding: 24px;
+  background: var(--bg-paper);
+  line-height: 1.6;
+  text-align: center;
 }
 
 @media (max-width: 680px) {

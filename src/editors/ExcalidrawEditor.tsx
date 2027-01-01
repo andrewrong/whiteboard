@@ -22,6 +22,8 @@ interface ExcalidrawEditorProps {
   boardId: string;
   initialData: any;
   isTvViewer: boolean;
+  /** The board was deleted elsewhere: it is only shown. */
+  readOnly?: boolean;
   palmRejection: boolean;
   gridEnabled: boolean;
   libraryModalOpen?: boolean;
@@ -81,6 +83,7 @@ export default function ExcalidrawEditor({
   boardId,
   initialData,
   isTvViewer,
+  readOnly = false,
   palmRejection,
   gridEnabled,
   libraryModalOpen = false,
@@ -527,7 +530,7 @@ export default function ExcalidrawEditor({
           setApiReady(Boolean(api));
         }}
         langCode="en"
-        viewModeEnabled={isTvViewer}
+        viewModeEnabled={isTvViewer || readOnly}
         zenModeEnabled={isTvViewer}
         initialData={preparedInitialData as any}
         onChange={handleChange}

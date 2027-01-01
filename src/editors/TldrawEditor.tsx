@@ -15,6 +15,8 @@ interface TldrawEditorProps {
   boardId: string;
   initialData: any;
   isTvViewer: boolean;
+  /** The board was deleted elsewhere: it is only shown. */
+  readOnly?: boolean;
   palmRejection: boolean;
   gridEnabled: boolean;
   onAutoActivatePen: () => void;
@@ -75,6 +77,7 @@ export default function TldrawEditor({
   boardId,
   initialData,
   isTvViewer,
+  readOnly = false,
   palmRejection,
   gridEnabled,
   onAutoActivatePen,
@@ -84,6 +87,9 @@ export default function TldrawEditor({
   unsavedIds,
 }: TldrawEditorProps) {
   const editorRef = useRef<Editor | null>(null);
+  // Read when the editor mounts, which may be after the board was deleted.
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const isHydratingRef = useRef(true);
   const uploadingAssetsRef = useRef<Set<string>>(new Set());
   const lastViewportSentAtRef = useRef(0);
@@ -177,6 +183,15 @@ export default function TldrawEditor({
       editor.updateInstanceState({ isGridMode: gridEnabled });
     }
   }, [gridEnabled]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !readOnly) return;
+    // A stroke under way is reported, and ended by leaving its tool.
+    reportNow(editor);
+    editor.setCurrentTool('hand');
+    editor.updateInstanceState({ isReadonly: true });
+  }, [readOnly]);
 
   useEffect(() => {
     const applyViewportBounds = (editor: Editor, bounds: { x: number; y: number; w: number; h: number }) => {
@@ -319,11 +334,11 @@ export default function TldrawEditor({
       editor.updateInstanceState({
         isGridMode: gridEnabled,
         isPenMode: isTvViewer ? false : palmRejection,
-        isReadonly: isTvViewer,
+        isReadonly: isTvViewer || readOnlyRef.current,
       });
 
       if (!isTvViewer) {
-        editor.setCurrentTool('draw');
+        editor.setCurrentTool(readOnlyRef.current ? 'hand' : 'draw');
       } else {
         setTimeout(() => {
           if (editorRef.current && editorRef.current.getCurrentPageShapeIds().size > 0) {

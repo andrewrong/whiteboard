@@ -1,6 +1,6 @@
 // Saves a board's changes, one request at a time. A change counts as saved only when the
 // server has confirmed it. No React or DOM here: everything outside is passed in.
-import { BACKUP_PREFIX, backupKeys, fieldNames, isRecord, parseFields, parseSaveNumber } from './backupReplay.ts';
+import { BACKUP_PREFIX, backupKeys, fieldNames, isRecord, parseFields, parseSaveNumber, writeToCopy } from './backupReplay.ts';
 import type { BackupStorage, BoardFields, SaveNumber } from './backupReplay.ts';
 import { mergeBoard, removedRecords, sameContent, withoutDeleted } from './boardMerge.ts';
 import type { Tombstone } from './boardMerge.ts';
@@ -40,6 +40,8 @@ export type BoardSaveDeps = {
   behind?: (boardId: string, contentRev: number) => void;
 };
 
+export type CreateBoard = (type: BoardType, title?: string) => Promise<BoardMeta>;
+
 /** What the user changed: the ids, and of those the deleted ones. */
 export type BoardEdit = { ids: readonly string[]; deleted: readonly Tombstone[] };
 
@@ -59,7 +61,6 @@ const BACKUP_FAILED = '改动太大，无法在本机备份，请等保存完成
 // saving while the page closes.
 const LARGE_CONTENT_CHARS = 4_000_000;
 const LARGE_CONTENT = '画板较大，请等保存完成再关闭';
-const DELETED_ELSEWHERE = '画板已在别处被删除，修改不会保存';
 // A save refused because the server has newer content is merged and sent again this often in
 // a row; after that it waits, a random moment longer so that windows do not stay in step.
 const CONFLICT_RETRIES = 3;
@@ -76,8 +77,13 @@ type Backup = {
   baseContentUpdatedAt: number;
   baseRev?: number;
   payload: BoardFields;
+  /** What a new board made from this backup needs: the board's type and title. */
+  type?: BoardType;
+  title?: string;
   /** The number of the content in `payload`. */
   save?: SaveNumber;
+  /** The new board a try to save this made. */
+  copyId?: string;
 };
 // Each change of a field gets a higher number, to tell which value a request or backup holds.
 type Field = keyof BoardFields;
@@ -95,11 +101,52 @@ function readBackup(storage: BackupStorage, key: string): Backup | null {
     const payload = parseFields(value.payload);
     const save = parseSaveNumber(value.save);
     const baseRev = typeof value.baseRev === 'number' ? value.baseRev : undefined;
-    return { savedAt: value.savedAt, baseUpdatedAt, baseContentUpdatedAt, baseRev, payload, save };
+    const type = value.type === 'tldraw' || value.type === 'excalidraw' ? value.type : undefined;
+    const title = typeof value.title === 'string' ? value.title : undefined;
+    const copyId = typeof value.copyId === 'string' ? value.copyId : undefined;
+    return { savedAt: value.savedAt, baseUpdatedAt, baseContentUpdatedAt, baseRev, payload, type, title, save, copyId };
   } catch {
     // Storage is unavailable or the entry is damaged: nothing can be restored from it.
     return null;
   }
+}
+
+/** A backup with content that a new board can be made from. */
+export type Leftover = {
+  boardId: string;
+  key: string;
+  /** What is stored under `key`. */
+  text: string;
+  type: BoardType;
+  title?: string;
+  fields: BoardFields;
+  copyId?: string;
+};
+
+/** The type of board that content is of, for backups that do not say. */
+function typeOfContent(data: unknown): BoardType | undefined {
+  if (!isRecord(data)) return undefined;
+  if (Array.isArray(data.elements)) return 'excalidraw';
+  return isRecord(data.store) || isRecord(data.schema) ? 'tldraw' : undefined;
+}
+
+/** The newest backup of a board that holds content and tells its type. */
+function latestLeftover(storage: BackupStorage, boardId: string): Leftover | null {
+  let latest: Leftover | null = null;
+  let latestAt = -Infinity;
+  for (const key of backupKeys(storage, boardId)) {
+    const backup = readBackup(storage, key);
+    if (!backup || backup.savedAt <= latestAt || backup.payload.data === undefined) continue;
+    const type = backup.type ?? typeOfContent(backup.payload.data);
+    if (!type) continue;
+    const title = backup.payload.title ?? backup.title;
+    const fields = title === undefined ? backup.payload : { ...backup.payload, title };
+    // Listed and read above, so storage can be read.
+    const text = storage.getItem(key) ?? '';
+    latest = { boardId, key, text, type, title, fields, copyId: backup.copyId };
+    latestAt = backup.savedAt;
+  }
+  return latest;
 }
 
 function removeBackup(storage: BackupStorage, key: string) {
@@ -162,6 +209,15 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   let mergedUnseen: unknown;
   // This page is deleting the board: what it hears of that is its own doing.
   let deleting = false;
+  // The board was deleted elsewhere: nothing is sent to it, and changes are only backed up.
+  let gone = false;
+  // A backup failed and has not been written since.
+  let unwritten = false;
+  let boardType: BoardType | undefined;
+  let boardTitle: string | undefined;
+  // The new board that the content of one that is gone is being saved to.
+  let copyId: string | undefined;
+  let savingAsNew: Promise<SavedBoard> | null = null;
   function covers(sent: Versions, held: Versions, name: Field): boolean {
     const sentVersion = sent[name];
     return sentVersion !== undefined && (held[name] ?? 0) <= sentVersion;
@@ -372,6 +428,9 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         baseContentUpdatedAt: keepsOld ? old.baseContentUpdatedAt : baseContentUpdatedAt,
         baseRev: keepsOld ? old.baseRev : baseRev,
         payload: { ...old?.payload, ...payload },
+        type: boardType ?? old?.type,
+        title: payload.title ?? boardTitle ?? old?.title,
+        copyId: copyId ?? old?.copyId,
         save: payload.data === undefined ? old?.save : numberOf(versions.data ?? 0),
       };
       const entry = JSON.stringify(backup);
@@ -379,11 +438,13 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       written = entry;
     } catch (error) {
       console.warn('The changes were not backed up', error);
+      unwritten = true;
       if (deps.isVisible()) tellBackupFailed();
       else owesBackupNotice = true;
       return;
     }
     owesBackupNotice = false;
+    unwritten = false;
     for (const name of fieldNames(payload)) backedUp[name] = versions[name];
   }
 
@@ -430,17 +491,54 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
 
   /** The board is gone: what the server has not confirmed stays in a backup on this device. */
   function deleted() {
-    if (discarded || deleting) return;
+    if (discarded || deleting || gone) return;
+    gone = true;
+    clearTimer();
     writeBackup();
-    stop();
-    setStatus('error');
-    deps.notify(DELETED_ELSEWHERE);
+    setStatus('gone');
     deps.onDeleted?.(boardId);
+  }
+
+  async function writeAsNew(current: BoardFields, create: CreateBoard): Promise<SavedBoard> {
+    add(current);
+    boardTitle = current.title ?? boardTitle;
+    writeBackup();
+    const type = boardType;
+    if (!type) throw new Error('The type of the board is not known');
+    const make = async () => {
+      const { id } = await create(type, boardTitle);
+      copyId = id;
+      writeBackup();
+      return id;
+    };
+    for (;;) {
+      let sent = version;
+      const meta = await writeToCopy(copyId, make, (id) => {
+        sent = version;
+        return deps.send(id, { ...unconfirmed() });
+      });
+      // Changed while it was written: the new board does not have that yet.
+      if (version !== sent) continue;
+      if (ownsBackup()) removeBackup(deps.storage, backupKey);
+      stop();
+      return meta;
+    }
+  }
+
+  /**
+   * Writes what the window shows of a board that is gone to a new board of the same type.
+   * The backup goes once the server has all of it. One try runs at a time.
+   */
+  function saveAsNew(current: BoardFields, create: CreateBoard): Promise<SavedBoard> {
+    savingAsNew ??= writeAsNew(current, create).finally(() => {
+      savingAsNew = null;
+    });
+    return savingAsNew;
   }
 
   async function run(): Promise<boolean> {
     // While the debounce timer runs, the newest changes wait for it.
-    while (pending && timer === null) {
+    while (pending && timer === null && !gone) {
       if (held(pending)) {
         writeBackup();
         setStatus('error');
@@ -458,6 +556,11 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
         const keepalive = !deps.isVisible() && fitsUnload(JSON.stringify(payload));
         const meta = await deps.send(boardId, payload, { keepalive });
         if (discarded) return true;
+        // What was confirmed went with the board.
+        if (gone) {
+          pending = { ...request.fields, ...pending };
+          return false;
+        }
         conflicts = 0;
         const answered = payload.save?.seq ?? 0;
         unanswered = unanswered.filter(({ seq }) => seq > answered);
@@ -472,6 +575,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       } catch (error) {
         if (discarded) return true;
         pending = { ...request.fields, ...pending };
+        if (gone) return false;
         if (isRecord(error) && error.status === 404 && !deleting) {
           deleted();
           return false;
@@ -485,6 +589,10 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
           conflicts += 1;
           await deps.content?.(boardId)?.whenIdle();
           if (discarded) return true;
+          if (gone) {
+            pending = { ...request.fields, ...pending };
+            return false;
+          }
           // The server answered with its record of the board. A newer one may have been read
           // meanwhile: then the save is just sent again.
           const board = error.board as ServerRecord;
@@ -505,6 +613,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
   /** Sends what is unsaved now. Resolves false when the server did not confirm it. */
   function flush(): Promise<boolean> {
     clearTimer();
+    if (gone) return running ?? Promise.resolve(false);
     if (!running && pending) {
       running = run().finally(() => {
         running = null;
@@ -531,6 +640,11 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
       for (const tombstone of edit?.deleted ?? []) tombstones.set(tombstone.id, tombstone);
       add(fields);
       for (const id of edit?.ids ?? []) edited.set(id, version);
+      if (fields.title !== undefined) boardTitle = fields.title;
+      if (gone) {
+        writeBackup();
+        return;
+      }
       // A hidden page may be shut down before the timer runs.
       if (!deps.isVisible()) writeBackup();
       schedule();
@@ -556,6 +670,8 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     },
     /** The page is hidden and may be shut down without notice. */
     hide(): void {
+      // Every change of a board that is gone has been backed up as it came.
+      if (gone && !unwritten) return;
       writeBackup();
       void flush();
     },
@@ -574,8 +690,9 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     /** The page is closing: a request may not finish any more. */
     pagehide(): void {
       const payload = unconfirmed();
-      if (!payload || discarded) return;
+      if (!payload || discarded || (gone && !unwritten)) return;
       writeBackup();
+      if (gone) return;
       // The backup is left to a replay, which compares it with the server's content.
       if (held(payload)) return;
       const sent = numberedPayload(payload);
@@ -590,14 +707,17 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     status: (): SaveStatus => status,
     unconfirmed,
     /** The record just read: later changes are based on it, unless some are still unsaved. */
-    basedOn(record: ServerTimes & { data?: unknown }): void {
+    basedOn(record: ServerTimes & { type?: BoardType; title?: string; data?: unknown }): void {
+      boardType = record.type ?? boardType;
       if (unconfirmed()) return;
+      boardTitle = record.title ?? boardTitle;
       rebase(record);
       // A list entry has no content.
       if (record.data !== undefined) see(record.data, record);
     },
     /** The server's newer content, read for the editor: shown, merged, and saved if need be. */
     receive(record: ServerRecord, content: BoardContent, isTv: boolean): void {
+      if (gone) return;
       const before = version;
       merge(record, content, isTv);
       if (version !== before) schedule();
@@ -614,6 +734,7 @@ function createBoardSave(boardId: string, deps: BoardSaveDeps) {
     /** Resolves once no request is under way. */
     settled: (): Promise<unknown> => running ?? Promise.resolve(),
     deleted,
+    saveAsNew,
     /** This page is about to delete the board, or has failed to. */
     deleting(now: boolean): void {
       deleting = now;
@@ -650,9 +771,53 @@ export function createBoardSaves(deps: BoardSaveDeps) {
     board(boardId).discard();
   }
 
+  // The new boards made for backups, also where storage cannot take a note of them.
+  const copies = new Map<string, string>();
+  // The save of a backup under way, by board.
+  const savingLeftovers = new Map<string, Promise<SavedBoard>>();
+
+  async function writeLeftover(leftover: Leftover, create: CreateBoard): Promise<SavedBoard> {
+    const { key, type, title, fields } = leftover;
+    /** False once another tab has rewritten or removed the entry. */
+    const isAsRead = () => deps.storage.getItem(key) === leftover.text;
+    const make = async () => {
+      const { id } = await create(type, title);
+      copies.set(key, id);
+      try {
+        if (isAsRead()) {
+          const noted = JSON.stringify({ ...JSON.parse(leftover.text), copyId: id });
+          deps.storage.setItem(key, noted);
+          // A retry is handed the same leftover.
+          leftover.text = noted;
+        }
+      } catch (error) {
+        console.warn('The id of the new board cannot be noted', error);
+      }
+      return id;
+    };
+    const meta = await writeToCopy(copies.get(key) ?? leftover.copyId, make, (id) => deps.send(id, fields));
+    try {
+      if (isAsRead()) deps.storage.removeItem(key);
+    } catch (error) {
+      console.warn('The backup was not cleared', error);
+    }
+    return meta;
+  }
+
   return {
     board,
     discard,
+    /** What is left on this device of a board that has been deleted. */
+    leftover: (boardId: string): Leftover | null => latestLeftover(deps.storage, boardId),
+    /** Writes a leftover to a new board and then clears it. One try per board runs at a time. */
+    saveLeftover(leftover: Leftover, create: CreateBoard): Promise<SavedBoard> {
+      let saving = savingLeftovers.get(leftover.boardId);
+      if (!saving) {
+        saving = writeLeftover(leftover, create).finally(() => savingLeftovers.delete(leftover.boardId));
+        savingLeftovers.set(leftover.boardId, saving);
+      }
+      return saving;
+    },
     /**
      * Reads a board for the editor: sends what is unsaved, then has `replay` deal with the
      * backups, unless changes of this page are still unsaved. The record returned includes

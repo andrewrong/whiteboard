@@ -159,6 +159,23 @@ function isGone(error: unknown): boolean {
 }
 
 /**
+ * Writes to the board an earlier try made, else to a new one. `make` notes the id for the
+ * next try. A noted board that has been deleted since is replaced.
+ */
+export async function writeToCopy<T>(
+  noted: string | undefined,
+  make: () => Promise<string>,
+  write: (id: string) => Promise<T>
+): Promise<T> {
+  try {
+    return await write(noted ?? (await make()));
+  } catch (error) {
+    if (noted === undefined || !isGone(error)) throw error;
+    return write(await make());
+  }
+}
+
+/**
  * Saves a backup to a copy of the board. The copy's id is noted in the backup first, so
  * that a later try writes the same copy.
  */
@@ -179,14 +196,8 @@ async function saveAsCopy(record: ReplayRecord, entry: Entry, deps: ReplayDeps):
     }
     return id;
   };
-  const noted = typeof entry.raw.copyId === 'string' ? entry.raw.copyId : null;
-  let meta: BoardMeta;
-  try {
-    meta = await deps.save(noted ?? (await makeCopy()), payload);
-  } catch (error) {
-    if (noted === null || !isGone(error)) throw error;
-    meta = await deps.save(await makeCopy(), payload);
-  }
+  const noted = typeof entry.raw.copyId === 'string' ? entry.raw.copyId : undefined;
+  const meta = await writeToCopy(noted, makeCopy, (id) => deps.save(id, payload));
   removeEntry(deps.storage, entry);
   deps.onSaved(meta);
   deps.notify(`本机有未保存的修改，已另存为「${title}」`);
