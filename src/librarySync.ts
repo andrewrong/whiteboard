@@ -9,10 +9,14 @@ import type { LibraryEntry } from './libraryEntries.ts';
 
 export type { LibraryEntry };
 
+/** The server's list and its version, which is null if the server names none. */
+export type ServerLibrary<T extends LibraryEntry> = { items: readonly T[]; version: string | null };
+
 export type LibrarySyncDeps<T extends LibraryEntry> = {
   /** Rejects unless the server's list was really read. */
-  fetchItems: () => Promise<readonly T[]>;
-  saveItems: (items: readonly T[]) => Promise<void>;
+  fetchItems: () => Promise<ServerLibrary<T>>;
+  /** Resolves to the new version; rejects with `status` 409 if `baseVersion` is not current. */
+  saveItems: (items: readonly T[], baseVersion: string | null) => Promise<string | null>;
   /** Replaces the editor's list with what `update` makes of its current one. */
   applyItems: (update: (current: readonly T[]) => readonly T[], options: ApplyOptions) => Promise<void>;
   notify: (message: string) => void;
@@ -27,7 +31,13 @@ const SAVE_DELAY_MS = 400;
 const ECHO_WINDOW_MS = 500;
 // Waits between tries while a change cannot be saved; the last one repeats.
 const RETRY_DELAYS_MS = [2000, 5000, 15000, 30000];
+// How often in a row a save refused as out of date is repeated without waiting.
+const MAX_IMMEDIATE_RETRIES = 3;
 const NOT_BACKED_UP = '素材没有备份，请不要关闭页面';
+
+function isConflict(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'status' in error && error.status === 409;
+}
 
 function listKey(items: readonly LibraryEntry[]): string {
   return JSON.stringify(items.map(entryKey));
@@ -66,7 +76,12 @@ export async function flushLibrary(): Promise<void> {
 const closedSyncs = new Set<{ handOver(): void }>();
 
 export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<T>) {
+  // False also when the server's list has a version that is not known here.
   let loaded = false;
+  // The version of the server's list that the next save is based on.
+  let version: string | null = null;
+  // Saves refused as out of date since the last one that went through.
+  let conflicts = 0;
   let everLoaded = false;
   let disposed = false;
   // Set once a newer editor has taken over what this one had not saved.
@@ -116,6 +131,12 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
     deps.notify(NOT_BACKED_UP);
   }
 
+  // Reads the list again without waiting, which then saves on top of it.
+  function readNow() {
+    if (reading) readAgain = true;
+    else void read();
+  }
+
   /** Saves the pending list; resolves to false if that failed. No save may be in flight. */
   function save(): Promise<boolean> {
     const items = pending;
@@ -125,17 +146,23 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
     const covered = taken;
     saving = (async () => {
       try {
-        await deps.saveItems(items);
+        version = await deps.saveItems(items, version);
         base = items;
         if (pending === items) pending = null;
         clearTaken(covered);
         writeBackup();
         retries = 0;
+        conflicts = 0;
         toldSaveFailed = false;
         return true;
-      } catch {
+      } catch (error) {
         // The server's list may have moved on, so it is read again before the next save.
         loaded = false;
+        if (isConflict(error) && conflicts < MAX_IMMEDIATE_RETRIES && !handedOver) {
+          conflicts += 1;
+          readNow();
+          return false;
+        }
         if (!toldSaveFailed && !toldNotBackedUp) deps.notify('Could not save the library');
         toldSaveFailed = true;
         retryLater();
@@ -180,16 +207,25 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
 
   // The editor is gone, so what it had not saved yet is merged and saved without it. An
   // editor that never took in the server's list saves nothing once it is closed.
-  async function saveClosed(server: readonly T[]) {
+  async function saveClosed(server: readonly T[], serverVersion: string | null | undefined) {
     if (handedOver || !everLoaded || pending === null) return;
+    // Without its version the list cannot be saved on; the read brings both.
+    if (serverVersion === undefined) return readNow();
     pending = merge(base, pending, server);
     base = server;
+    version = serverVersion;
     await saveFinished();
     await save();
   }
 
-  // `stale` says whether a newer read is due, which then does the saving.
-  async function apply(server: readonly T[], stale: () => boolean, options: ApplyOptions = {}) {
+  // `stale` says whether a newer read is due, which then does the saving. `serverVersion` is
+  // undefined when the list came without one.
+  async function apply(
+    server: readonly T[],
+    serverVersion: string | null | undefined,
+    stale: () => boolean,
+    options: ApplyOptions = {},
+  ) {
     let next: readonly T[] = server;
     let editsBefore = edits;
     let restored = server;
@@ -221,28 +257,36 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
         echoes = echoes.filter((echo) => !expected.includes(echo));
       }, ECHO_WINDOW_MS);
     }
-    if (disposed) return saveClosed(server);
-    loaded = true;
+    if (disposed) return saveClosed(server, serverVersion);
+    loaded = serverVersion !== undefined;
     everLoaded = true;
     replayed = true;
     left = null;
     warned = false;
     stopRetrying();
     // A save started in the meantime is newer than this list.
-    if (saves === savesBefore) base = server;
+    if (saves === savesBefore) {
+      base = server;
+      if (serverVersion !== undefined) version = serverVersion;
+    }
     const unsaved = !sameEntries(next, server);
     // A change made in the meantime has its own save coming, with a newer list.
     if (edits === editsBefore) {
       clearTimer();
       pending = unsaved ? next : null;
     }
-    if (pending === null) retries = 0;
+    if (pending === null) {
+      retries = 0;
+      conflicts = 0;
+    }
     // A list that needs no save already has what the backups held.
     if (!unsaved) clearTaken(taken);
     writeBackup();
     if (!unsaved) return;
     await saveFinished();
-    if (!stale()) await save();
+    if (stale()) return;
+    if (loaded) await save();
+    else await read();
   }
 
   // True while there are changes that only a read can get saved.
@@ -269,8 +313,8 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
         const server = await deps.fetchItems();
         // A list read while a save was starting, or before news of a change, may be old.
         if (saves !== savesBefore || readAgain) readAgain = true;
-        else if (disposed) await saveClosed(server);
-        else await apply(server, () => readAgain);
+        else if (disposed) await saveClosed(server.items, server.version);
+        else await apply(server.items, server.version, () => readAgain);
       } catch {
         readFailed();
         return;
@@ -312,7 +356,8 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
       } else if (saving) {
         // A read may fall due meanwhile, so look again before sending anything.
         await saving;
-      } else if (!(await save())) {
+      } else if (!(await save()) && !reading) {
+        // A save refused as out of date has a read under way, which repeats it.
         throw new Error(failure);
       }
       clearTimer();
@@ -335,7 +380,7 @@ export function createLibrarySync<T extends LibraryEntry>(deps: LibrarySyncDeps<
       if (reading) readAgain = true;
       try {
         await saveFinished();
-        await apply(server, () => reading !== null, options);
+        await apply(server, undefined, () => reading !== null, options);
       } catch {
         // For example an entry the editor cannot take in; a fresh read is filtered by the server.
         await read();

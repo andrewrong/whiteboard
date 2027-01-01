@@ -302,10 +302,24 @@ async function readLibraryFile() {
 async function readSavedLibrary() {
   const { items, corrupt } = await readLibraryFile();
   if (corrupt) console.error('[library] saved library is corrupt; showing an empty one');
+  return servedItems(items);
+}
+
+function servedItems(items) {
   return items.flatMap((item) => {
     const elements = Array.isArray(item?.elements) ? item.elements.filter(isValidElement) : [];
     return elements.length > 0 ? [{ ...item, elements }] : [];
   });
+}
+
+// Names the content of the library as clients see it, so that a writer can tell whether the
+// list it started from is still the current one.
+function libraryVersion(served) {
+  return crypto.createHash('sha256').update(JSON.stringify(served)).digest('hex').slice(0, 24);
+}
+
+function setLibraryVersion(res, items) {
+  res.setHeader('X-Library-Version', libraryVersion(servedItems(items)));
 }
 
 async function backupCorruptLibrary(bytes) {
@@ -325,9 +339,18 @@ async function writeLibrary(previous, libraryItems) {
   await writeJsonAtomic(libraryFilePath, { type: 'excalidrawlib', version: 2, libraryItems });
 }
 
-// Replaces the whole library.
-function replaceLibrary(libraryItems) {
-  return withLibraryQueue(async () => writeLibrary(await readLibraryFile(), libraryItems));
+// Replaces the whole library, unless `baseVersion` is given and is not the current one. Then
+// nothing is written and the current version is returned; otherwise null.
+function replaceLibrary(libraryItems, baseVersion) {
+  return withLibraryQueue(async () => {
+    const previous = await readLibraryFile();
+    if (baseVersion !== undefined) {
+      const current = libraryVersion(servedItems(previous.items));
+      if (current !== baseVersion) return current;
+    }
+    await writeLibrary(previous, libraryItems);
+    return null;
+  });
 }
 
 function mergeAndSaveLibrary(newItems) {
@@ -453,7 +476,9 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/library', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
-    res.json({ libraryItems: await readSavedLibrary() });
+    const libraryItems = await readSavedLibrary();
+    setLibraryVersion(res, libraryItems);
+    res.json({ libraryItems });
   } catch (err) {
     sendServerError(res, err, 'Failed to read library');
   }
@@ -470,7 +495,13 @@ app.put('/api/library', async (req, res) => {
     if (requested.length > 0 && normalized.length === 0) {
       return res.status(400).json({ error: 'No valid Excalidraw library items found' });
     }
-    await replaceLibrary(normalized);
+    // Pages from before versions send none, and write as they did.
+    const conflict = await replaceLibrary(normalized, req.get('X-Library-Base-Version'));
+    if (conflict !== null) {
+      res.setHeader('X-Library-Version', conflict);
+      return res.status(409).json({ error: 'The library has changed since it was read' });
+    }
+    setLibraryVersion(res, normalized);
     broadcastAll({ type: 'library-updated', count: normalized.length });
     res.json({ ok: true, libraryItems: normalized });
   } catch (err) {
@@ -511,6 +542,7 @@ app.post('/api/library/import', async (req, res) => {
 
     const { libraryItems, addedCount } = await mergeAndSaveLibrary(items);
     broadcastAll({ type: 'library-updated', count: libraryItems.length });
+    setLibraryVersion(res, libraryItems);
     res.json({
       ok: true,
       importedCount: items.length,
