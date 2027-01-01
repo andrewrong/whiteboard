@@ -62,11 +62,11 @@ test('saving the title or the grid keeps the time of the content', async () => {
   await writeFile(path.join(boardsDir, `${id}.json`), JSON.stringify({ id, title: 'Timed', updatedAt: 400, data: null }));
   const stored = async () => JSON.parse(await readFile(path.join(boardsDir, `${id}.json`), 'utf8'));
 
-  assert.equal((await saveBoardUpdate(id, { title: 'Renamed' })).contentUpdatedAt, 400);
-  assert.equal((await saveBoardUpdate(id, { gridEnabled: false })).contentUpdatedAt, 400);
+  assert.equal((await saveBoardUpdate(id, { title: 'Renamed' })).meta.contentUpdatedAt, 400);
+  assert.equal((await saveBoardUpdate(id, { gridEnabled: false })).meta.contentUpdatedAt, 400);
   assert.equal((await stored()).contentUpdatedAt, 400);
 
-  const saved = await saveBoardUpdate(id, { data: { n: 1 } });
+  const { meta: saved } = await saveBoardUpdate(id, { data: { n: 1 } });
   assert.ok(saved.contentUpdatedAt > 400);
   assert.equal(saved.contentUpdatedAt, saved.updatedAt);
   assert.equal((await stored()).contentUpdatedAt, saved.updatedAt);

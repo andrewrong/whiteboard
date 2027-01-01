@@ -12,18 +12,22 @@ import {
   uploadPdfAndRender,
   type RenderedPdfPage,
 } from './api';
+import { isRecord } from './backupReplay';
 import { boardReplay, connectBoardPage } from './boardPageEvents';
-import { createBoardSaves } from './boardSave';
+import { createBoardSaves, type BoardEdit, type Leftover } from './boardSave';
 import { createReconnectSync, type BoardContent, type RegisterContent } from './reconnectSync';
 import { flushLibrary } from './librarySync';
 import { claimTabId } from './tabId';
 import { realtime } from './realtime';
 import type { BoardMeta, BoardRecord, BoardType, SaveStatus } from './types';
 import { Bookshelf } from './components/Bookshelf';
+import { DeletedBanner, DeletedScreen } from './components/DeletedBoard';
 import { ArrowLeftIcon, CheckIcon, DiagramIcon, FilePdfIcon, GridIcon, PalmShieldIcon, TvIcon } from './icons';
 
 const TldrawEditor = lazy(() => import('./editors/TldrawEditor'));
 const ExcalidrawEditor = lazy(() => import('./editors/ExcalidrawEditor'));
+
+const SAVE_AS_NEW_FAILED = '另存失败，本机备份还在，可以再试';
 
 function readRoute(): { mode: 'bookshelf' | 'board' | 'tv'; boardId: string | null } {
   const params = new URLSearchParams(window.location.search);
@@ -76,6 +80,12 @@ export function App() {
 
   const toastTimerRef = useRef<number | null>(null);
 
+  // Boards deleted elsewhere while this page had them.
+  const [goneIds, setGoneIds] = useState<ReadonlySet<string>>(new Set<string>());
+  // The backup offered for a board that was found deleted on opening it.
+  const [leftover, setLeftover] = useState<Leftover | null>(null);
+  const [savingAsNew, setSavingAsNew] = useState(false);
+
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -95,13 +105,6 @@ export function App() {
   const isTvRef = useRef(routeMode === 'tv');
   isTvRef.current = routeMode === 'tv';
 
-  const registerContent = useCallback<RegisterContent>((boardId, type, content) => {
-    contentRef.current = { boardId, type, content };
-    return () => {
-      if (contentRef.current?.content === content) contentRef.current = null;
-    };
-  }, []);
-
   const [{ saves, reconnect }] = useState(() => {
     const saves = createBoardSaves({
       holds: (boardId) => reconnect.holds(boardId),
@@ -114,7 +117,14 @@ export function App() {
       clearTimer: (id) => window.clearTimeout(id),
       isVisible: () => document.visibilityState === 'visible',
       notify: showToast,
-      onDeleted: (boardId) => realtime.drop(boardId),
+      onDeleted: (boardId) => {
+        realtime.drop(boardId);
+        setGoneIds((prev) => new Set(prev).add(boardId));
+      },
+      // A TV only shows the board: nothing of it is merged.
+      content: (boardId) =>
+        !isTvRef.current && contentRef.current?.boardId === boardId ? contentRef.current.content : null,
+      behind: (boardId, contentRev) => reconnect.saved(boardId, contentRev),
       onStatus: (boardId, status) => {
         if (boardId === activeBoardIdRef.current) showSaveStatus(status);
       },
@@ -129,6 +139,23 @@ export function App() {
     });
     return { saves, reconnect };
   });
+
+  const registerContent = useCallback<RegisterContent>(
+    (boardId, type, content) => {
+      contentRef.current = { boardId, type, content };
+      reconnect.shown(boardId);
+      return () => {
+        if (contentRef.current?.content === content) contentRef.current = null;
+      };
+    },
+    [reconnect]
+  );
+
+  // Asked by the editors before they apply a live message.
+  const unsavedIds = useCallback(
+    (boardId: string, arriving?: readonly string[]) => reconnect.unsaved(boardId, arriving),
+    [reconnect]
+  );
 
   useEffect(() => {
     const unsubscribe = realtime.onStatus(reconnect.status);
@@ -227,6 +254,8 @@ export function App() {
         }
       } else if (msg.type === 'stage-change') {
         setTvStageBoardId(msg.boardId || null);
+      } else if (msg.type === 'board-saved' && typeof msg.boardId === 'string' && typeof msg.contentRev === 'number') {
+        reconnect.saved(msg.boardId, msg.contentRev);
       } else if (msg.type === 'board-deleted' && typeof msg.boardId === 'string') {
         // A TV saves nothing, so it has nothing to stop.
         if (!isTvRef.current) saves.board(msg.boardId).deleted();
@@ -241,9 +270,10 @@ export function App() {
       unsubStatus();
       unsubMsg();
     };
-  }, [effectiveBoardId, saves]);
+  }, [effectiveBoardId, saves, reconnect]);
 
   useEffect(() => {
+    setLeftover(null);
     if (!effectiveBoardId) {
       setCurrentBoard(null);
       setBoardError(null);
@@ -274,6 +304,9 @@ export function App() {
       .catch((err: any) => {
         if (cancelled) return;
         setBoardError(err?.message || 'Failed to load board');
+        if (routeMode !== 'tv' && isRecord(err) && err.status === 404) {
+          setLeftover(saves.leftover(effectiveBoardId));
+        }
       })
       .finally(() => {
         if (!cancelled) setBoardLoading(false);
@@ -293,9 +326,9 @@ export function App() {
   useEffect(() => connectBoardPage({ window, document, saves }), [saves]);
 
   const handleSnapshotChange = useCallback(
-    (boardId: string, data: unknown, pageCount: number, itemCount: number) => {
+    (boardId: string, data: unknown, pageCount: number, itemCount: number, edit?: BoardEdit) => {
       if (routeMode === 'tv') return;
-      saves.board(boardId).change({ data, pageCount, itemCount });
+      saves.board(boardId).change({ data, pageCount, itemCount }, edit);
     },
     [routeMode, saves]
   );
@@ -317,13 +350,54 @@ export function App() {
   }, [activeBoardId, gridEnabled, saves]);
 
   const handleBackToBookshelf = useCallback(async () => {
+    // A stroke of a deleted board not reported yet still belongs in its backup.
+    const shown = contentRef.current;
+    if (shown && goneIds.has(shown.boardId)) shown.content.report?.();
     await flushPendingSaveNow();
     setLibraryModalOpen(false);
     window.history.pushState(null, '', '/');
     setRouteMode('bookshelf');
     setActiveBoardId(null);
     loadBoardsList();
-  }, [flushPendingSaveNow, loadBoardsList]);
+  }, [flushPendingSaveNow, loadBoardsList, goneIds]);
+
+  /** Runs a save of a deleted board to a new board, and opens that if the user is still there. */
+  const openSavedAsNew = useCallback(
+    async (sourceId: string, save: () => Promise<BoardMeta>) => {
+      setSavingAsNew(true);
+      try {
+        const meta = await save();
+        setBoards((prev) => [meta, ...prev.filter((b) => b.id !== meta.id)]);
+        if (activeBoardIdRef.current === sourceId) {
+          // Back leads to the list, not to the board that is gone.
+          window.history.replaceState(null, '', '/');
+          openBoard(meta.id);
+        }
+      } catch (error) {
+        console.warn('The new board was not saved', error);
+        showToast(SAVE_AS_NEW_FAILED);
+      } finally {
+        setSavingAsNew(false);
+      }
+    },
+    [openBoard, showToast]
+  );
+
+  const handleSaveShownAsNew = useCallback(() => {
+    if (!currentBoard) return;
+    const save = saves.board(currentBoard.id);
+    const shown = contentRef.current?.boardId === currentBoard.id ? contentRef.current.content : null;
+    shown?.report?.();
+    const content = shown ? shown.read() : { data: save.unconfirmed()?.data ?? currentBoard.data };
+    void openSavedAsNew(currentBoard.id, () =>
+      save.saveAsNew({ ...content, title: currentBoard.title, gridEnabled }, createBoard)
+    );
+  }, [currentBoard, gridEnabled, saves, openSavedAsNew]);
+
+  const handleSaveLeftoverAsNew = useCallback(() => {
+    if (!leftover) return;
+    void openSavedAsNew(leftover.boardId, () => saves.saveLeftover(leftover, createBoard));
+  }, [leftover, saves, openSavedAsNew]);
 
   const handleHeaderRename = useCallback(async () => {
     setEditingHeaderTitle(false);
@@ -411,8 +485,9 @@ export function App() {
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
                   registerContent={registerContent}
-                  onChangeSnapshot={(data, pageCount, itemCount) =>
-                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                  unsavedIds={unsavedIds}
+                  onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                   }
                 />
               ) : (
@@ -424,8 +499,9 @@ export function App() {
                   gridEnabled={gridEnabled}
                   onAutoActivatePen={handleAutoActivatePen}
                   registerContent={registerContent}
-                  onChangeSnapshot={(data, pageCount, itemCount) =>
-                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                  unsavedIds={unsavedIds}
+                  onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                    handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                   }
                 />
               )}
@@ -473,6 +549,9 @@ export function App() {
     );
   }
 
+  const deletedLeftover = leftover?.boardId === activeBoardId ? leftover : null;
+  const readOnly = currentBoard?.id === activeBoardId && goneIds.has(activeBoardId);
+
   return (
     <div className="workspace-shell">
       {toastMsg && <div className="floating-toast">{toastMsg}</div>}
@@ -490,7 +569,9 @@ export function App() {
 
           <span className="topbar-divider" aria-hidden="true" />
 
-          {editingHeaderTitle ? (
+          {deletedLeftover ? (
+            <span className="topbar-title-btn">{deletedLeftover.title || '画板'}</span>
+          ) : editingHeaderTitle ? (
             <form
               className="topbar-rename-form"
               onSubmit={(e) => {
@@ -515,7 +596,7 @@ export function App() {
               type="button"
               className="topbar-title-btn"
               onClick={() => {
-                if (currentBoard) {
+                if (currentBoard && !readOnly) {
                   setHeaderTitleDraft(currentBoard.title);
                   setEditingHeaderTitle(true);
                 }
@@ -527,7 +608,7 @@ export function App() {
           )}
         </div>
 
-        <div className="topbar-right">
+        <div className="topbar-right" style={deletedLeftover ? { display: 'none' } : undefined}>
           {tvClients > 0 && (
             <button
               type="button"
@@ -551,7 +632,7 @@ export function App() {
           <button
             type="button"
             className="pill-toggle"
-            disabled={pdfImporting}
+            disabled={pdfImporting || readOnly}
             onClick={() => pdfInputRef.current?.click()}
             title="Import PDF pages as locked background images for handwriting annotation"
           >
@@ -563,6 +644,7 @@ export function App() {
             <button
               type="button"
               className="pill-toggle"
+              disabled={readOnly}
               onClick={() => setLibraryModalOpen(true)}
               title="Browse & install Excalidraw shape libraries"
             >
@@ -594,7 +676,7 @@ export function App() {
             <span>Grid</span>
           </button>
 
-          <button
+          {saveStatus !== 'gone' && <button
             type="button"
             className={`save-indicator status-${saveStatus}`}
             onClick={flushPendingSaveNow}
@@ -607,12 +689,18 @@ export function App() {
               {saveStatus === 'offline' && 'Offline'}
               {saveStatus === 'error' && 'Retry Save'}
             </span>
-          </button>
+          </button>}
         </div>
       </header>
 
+      {readOnly && (
+        <DeletedBanner saving={savingAsNew} onSaveAsNew={handleSaveShownAsNew} onBack={handleBackToBookshelf} />
+      )}
+
       <main className="workspace-canvas-area">
-        {boardLoading || !currentBoard ? (
+        {deletedLeftover ? (
+          <DeletedScreen saving={savingAsNew} onSaveAsNew={handleSaveLeftoverAsNew} onBack={handleBackToBookshelf} />
+        ) : boardLoading || !currentBoard ? (
           boardError ? (
             <div className="workspace-placeholder">
               <p>{boardError}</p>
@@ -638,12 +726,14 @@ export function App() {
                 boardId={currentBoard.id}
                 initialData={currentBoard.data}
                 isTvViewer={false}
+                readOnly={readOnly}
                 palmRejection={palmRejection}
                 gridEnabled={gridEnabled}
                 onAutoActivatePen={handleAutoActivatePen}
                 registerContent={registerContent}
-                onChangeSnapshot={(data, pageCount, itemCount) =>
-                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                unsavedIds={unsavedIds}
+                onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                 }
                 registerPdfInserter={(fn) => {
                   pdfInserterRef.current = fn;
@@ -654,6 +744,7 @@ export function App() {
                 boardId={currentBoard.id}
                 initialData={currentBoard.data}
                 isTvViewer={false}
+                readOnly={readOnly}
                 palmRejection={palmRejection}
                 gridEnabled={gridEnabled}
                 libraryModalOpen={libraryModalOpen}
@@ -661,8 +752,9 @@ export function App() {
                 onToast={showToast}
                 onAutoActivatePen={handleAutoActivatePen}
                 registerContent={registerContent}
-                onChangeSnapshot={(data, pageCount, itemCount) =>
-                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount)
+                unsavedIds={unsavedIds}
+                onChangeSnapshot={(data, pageCount, itemCount, edit) =>
+                  handleSnapshotChange(currentBoard.id, data, pageCount, itemCount, edit)
                 }
                 registerPdfInserter={(fn) => {
                   pdfInserterRef.current = fn;

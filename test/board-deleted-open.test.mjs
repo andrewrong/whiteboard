@@ -5,7 +5,6 @@ import { realtime } from '../src/realtime.ts';
 import { createReconnectSync } from '../src/reconnectSync.ts';
 import { settle, setup } from './board-save.mjs';
 
-const NOTICE = '画板已在别处被删除，修改不会保存';
 const gone = () => Object.assign(new Error('HTTP 404'), { status: 404 });
 
 /** Everything that could still send or write is tried. */
@@ -19,26 +18,30 @@ async function tryEverything({ saves, tick }) {
   await settle();
 }
 
-test('told of the deletion, the page keeps one backup, says so once and sends nothing more', async () => {
+test('told of the deletion, the page keeps one backup, reports it once and sends nothing more', async () => {
   // covers: A4
-  const context = setup();
+  const reported = [];
+  const context = setup({ onDeleted: (boardId) => reported.push(boardId) });
   const { world, saves, backup } = context;
   saves.board('b1').change({ data: { n: 1 } });
   saves.board('b1').deleted();
   saves.board('b1').deleted();
   assert.deepEqual(backup('b1').payload, { data: { n: 1 } });
   await tryEverything(context);
-  assert.deepEqual(world.notices, [NOTICE]);
+  assert.deepEqual(reported, ['b1']);
+  assert.deepEqual(world.notices, []);
   assert.equal(world.sends.length, 0);
   assert.equal(world.beacons.length, 0);
-  assert.deepEqual(backup('b1').payload, { data: { n: 1 } });
+  assert.deepEqual(backup('b1').payload, { data: { n: 'later' } });
   assert.equal(world.storage.map.size, 1);
 });
 
 test('a save answered with 404 stops the same way', async () => {
   // covers: A4
   const sends = [];
+  const reported = [];
   const context = setup({
+    onDeleted: (boardId) => reported.push(boardId),
     send: async (boardId) => {
       sends.push(boardId);
       throw gone();
@@ -48,24 +51,28 @@ test('a save answered with 404 stops the same way', async () => {
   saves.board('b1').change({ data: { n: 1 } });
   await saves.board('b1').flush();
   await tryEverything(context);
-  assert.deepEqual(world.notices, [NOTICE]);
+  assert.deepEqual(reported, ['b1']);
+  assert.deepEqual(world.notices, []);
   assert.equal(sends.length, 1);
   assert.equal(world.beacons.length, 0);
-  assert.deepEqual(backup('b1').payload, { data: { n: 1 } });
+  assert.deepEqual(backup('b1').payload, { data: { n: 'later' } });
 });
 
 test('with nothing unconfirmed, no backup is written', () => {
   // covers: A4
-  const { world, saves } = setup();
+  const reported = [];
+  const { world, saves } = setup({ onDeleted: (boardId) => reported.push(boardId) });
   saves.board('b1').deleted();
-  assert.deepEqual(world.notices, [NOTICE]);
+  assert.deepEqual(reported, ['b1']);
+  assert.deepEqual(world.notices, []);
   assert.equal(world.storage.map.size, 0);
 });
 
 test('a reconnect that finds the board gone stops saving it', async () => {
   // covers: A4
   let sync;
-  const context = setup({ holds: (id) => sync.holds(id) });
+  const reported = [];
+  const context = setup({ holds: (id) => sync.holds(id), onDeleted: (boardId) => reported.push(boardId) });
   const { world, saves, backup } = context;
   const save = saves.board('b1');
   const content = { whenIdle: () => Promise.resolve() };
@@ -81,14 +88,16 @@ test('a reconnect that finds the board gone stops saving it', async () => {
   sync.status(true);
   await settle();
   await tryEverything(context);
-  assert.deepEqual(world.notices, [NOTICE]);
+  assert.deepEqual(reported, ['b1']);
+  assert.deepEqual(world.notices, []);
   assert.equal(world.sends.length, 0);
-  assert.deepEqual(backup('b1').payload, { data: { n: 1 } });
+  assert.deepEqual(backup('b1').payload, { data: { n: 'later' } });
 });
 
 test('deleting a board from this page says nothing, even if told or answered 404 meanwhile', async () => {
   // covers: A4
-  const { world, saves } = setup();
+  const reported = [];
+  const { world, saves } = setup({ onDeleted: (boardId) => reported.push(boardId) });
   saves.board('b1').change({ data: { n: 1 } });
   void saves.board('b1').flush();
   await saves.remove('b1', async () => {
@@ -96,6 +105,7 @@ test('deleting a board from this page says nothing, even if told or answered 404
     await world.sends[0].fail();
   });
   saves.board('b1').deleted();
+  assert.deepEqual(reported, []);
   assert.deepEqual(world.notices, []);
   assert.equal(world.storage.map.size, 0);
 });
@@ -115,7 +125,8 @@ test('a board whose deletion failed is saved as before', async () => {
 test('a TV that finds its board gone on reconnect gives no notice', async () => {
   // covers: A4
   let sync;
-  const context = setup({ holds: (id) => sync.holds(id) });
+  const reported = [];
+  const context = setup({ holds: (id) => sync.holds(id), onDeleted: (boardId) => reported.push(boardId) });
   const { world, saves } = context;
   const content = { whenIdle: () => Promise.resolve() };
   sync = createReconnectSync({
@@ -128,6 +139,7 @@ test('a TV that finds its board gone on reconnect gives no notice', async () => 
   sync.status(false);
   sync.status(true);
   await settle();
+  assert.deepEqual(reported, []);
   assert.deepEqual(world.notices, []);
 });
 

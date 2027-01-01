@@ -191,3 +191,18 @@ test('shown again, a board left unread is merged with the server’s and then sa
   assert.equal(world.sends.length, 1);
   assert.deepEqual(ids(world.sends[0].payload.data), ['a', 'mine', 'theirs']);
 });
+
+test('a board shown again is read at once, so that live messages are applied again', async () => {
+  // covers: A3
+  const { server, editor, sync, leaveEditor, enterEditor, elsewhere } = await open();
+  sync.status(false);
+  leaveEditor();
+  sync.status(true);
+  elsewhere(20, el('theirs'));
+  enterEditor();
+  sync.shown('b1');
+  await settle();
+  assert.equal(server.reads, 1);
+  assert.deepEqual(ids(editor.data), ['theirs']);
+  assert.deepEqual(sync.unsaved('b1'), new Set());
+});

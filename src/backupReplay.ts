@@ -20,7 +20,7 @@ export const BACKUP_PREFIX = 'wb_offline_backup_';
 export type ReplayDeps = {
   storage: BackupStorage;
   /** Resolves only when the server has confirmed the save. */
-  save: (boardId: string, payload: BoardFields & { save?: SaveNumber }) => Promise<BoardMeta>;
+  save: (boardId: string, payload: BoardFields & { save?: SaveNumber; baseRev?: number }) => Promise<BoardMeta & { savedRev?: number }>;
   duplicate: (boardId: string) => Promise<BoardMeta>;
   onSaved: (meta: BoardMeta) => void;
   notify: (message: string) => void;
@@ -86,6 +86,8 @@ type Entry = {
   baseUpdatedAt: number | undefined;
   /** Likewise of the content alone; older backups have none. */
   baseContentUpdatedAt: number | undefined;
+  /** The version of the content it was made from; older backups have none. */
+  baseRev: number | undefined;
   payload: BoardFields;
   /** The number of the content in `payload`; older backups have none. */
   save: SaveNumber | undefined;
@@ -106,6 +108,7 @@ function readEntry(storage: BackupStorage, key: string): Entry | null {
       savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0,
       baseUpdatedAt: typeof raw.baseUpdatedAt === 'number' ? raw.baseUpdatedAt : undefined,
       baseContentUpdatedAt: typeof raw.baseContentUpdatedAt === 'number' ? raw.baseContentUpdatedAt : undefined,
+      baseRev: typeof raw.baseRev === 'number' ? raw.baseRev : undefined,
       payload: parseFields(raw.payload),
       save: parseSaveNumber(raw.save),
     };
@@ -156,6 +159,23 @@ function isGone(error: unknown): boolean {
 }
 
 /**
+ * Writes to the board an earlier try made, else to a new one. `make` notes the id for the
+ * next try. A noted board that has been deleted since is replaced.
+ */
+export async function writeToCopy<T>(
+  noted: string | undefined,
+  make: () => Promise<string>,
+  write: (id: string) => Promise<T>
+): Promise<T> {
+  try {
+    return await write(noted ?? (await make()));
+  } catch (error) {
+    if (noted === undefined || !isGone(error)) throw error;
+    return write(await make());
+  }
+}
+
+/**
  * Saves a backup to a copy of the board. The copy's id is noted in the backup first, so
  * that a later try writes the same copy.
  */
@@ -176,17 +196,34 @@ async function saveAsCopy(record: ReplayRecord, entry: Entry, deps: ReplayDeps):
     }
     return id;
   };
-  const noted = typeof entry.raw.copyId === 'string' ? entry.raw.copyId : null;
-  let meta: BoardMeta;
-  try {
-    meta = await deps.save(noted ?? (await makeCopy()), payload);
-  } catch (error) {
-    if (noted === null || !isGone(error)) throw error;
-    meta = await deps.save(await makeCopy(), payload);
-  }
+  const noted = typeof entry.raw.copyId === 'string' ? entry.raw.copyId : undefined;
+  const meta = await writeToCopy(noted, makeCopy, (id) => deps.save(id, payload));
   removeEntry(deps.storage, entry);
   deps.onSaved(meta);
   deps.notify(`本机有未保存的修改，已另存为「${title}」`);
+}
+
+/**
+ * Saves a backup to the board it is of. The server refuses content made from a version it no
+ * longer has: that goes to a copy instead. Returns the record to show.
+ */
+async function saveInPlace<T extends ReplayRecord>(record: T, entry: Entry, fields: BoardFields, deps: ReplayDeps): Promise<T> {
+  const { data } = fields;
+  const save = data === undefined ? undefined : entry.save;
+  const payload = { ...fields, ...(save && { save }), ...(data !== undefined && entry.baseRev !== undefined && { baseRev: entry.baseRev }) };
+  let saved: Awaited<ReturnType<ReplayDeps['save']>>;
+  try {
+    saved = await deps.save(record.id, payload);
+  } catch (error) {
+    if (!isRecord(error) || error.status !== 409) throw error;
+    await saveAsCopy(record, entry, deps);
+    return record;
+  }
+  const { savedRev, ...meta } = saved;
+  removeEntry(deps.storage, entry);
+  deps.onSaved(meta);
+  // `data` is shown as of the version it produced, also when the board was saved again since.
+  return { ...record, ...fields, ...meta, ...(data !== undefined && savedRev !== undefined && { contentRev: savedRev }) };
 }
 
 /**
@@ -217,11 +254,7 @@ export async function replayBackups<T extends ReplayRecord>(record: T, deps: Rep
         // A title or grid written to the board since is newer than the backup's.
         const { data, pageCount, itemCount } = rest;
         const fields = unchanged ? rest : parseFields({ data, pageCount, itemCount });
-        const numbered = data !== undefined && save !== undefined;
-        const meta = await deps.save(shown.id, numbered ? { ...fields, save } : fields);
-        shown = { ...shown, ...fields, ...meta };
-        removeEntry(deps.storage, entry);
-        deps.onSaved(meta);
+        shown = await saveInPlace(shown, entry, fields, deps);
       } else if (rest.data === undefined) {
         // Only a title or the grid: the board's newer ones win.
         removeEntry(deps.storage, entry);
