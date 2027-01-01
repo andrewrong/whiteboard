@@ -31,6 +31,16 @@ let activeStageBoardId = null;
 const lastViewportByBoard = new Map();
 let cachedCatalog = { fetchedAt: 0, items: null };
 
+// The version of `data`: one more with every write of it. Records without one are at 0.
+function contentRevOf(record) {
+  return record.contentRev ?? 0;
+}
+
+// A board as clients read it.
+function toRecord(parsed) {
+  return { ...parsed, contentRev: contentRevOf(parsed) };
+}
+
 function toMeta(parsed) {
   const updatedAt = parsed.updatedAt || Date.now();
   return {
@@ -41,6 +51,7 @@ function toMeta(parsed) {
     updatedAt,
     // Records written before the content had a time of its own only have updatedAt.
     contentUpdatedAt: parsed.contentUpdatedAt || updatedAt,
+    contentRev: contentRevOf(parsed),
     pageCount: parsed.pageCount ?? 1,
     itemCount: parsed.itemCount ?? 0,
     gridEnabled: Boolean(parsed.gridEnabled),
@@ -125,6 +136,12 @@ function hasInvalidSave(payload) {
   return !(typeof save?.session === 'string' && isValidId(save.session) && Number.isSafeInteger(save.seq) && save.seq > 0);
 }
 
+// `baseRev` is the version the content of a save was made from; a request may leave it out.
+function hasInvalidBaseRev(payload) {
+  const { baseRev } = payload;
+  return baseRev !== undefined && !(Number.isSafeInteger(baseRev) && baseRev >= 0);
+}
+
 // A repeated or late request: its source has already saved this number or a later one.
 function isStaleSave(recentSaves, save) {
   return !!save && recentSaves.some((entry) => entry.session === save.session && entry.seq >= save.seq);
@@ -132,12 +149,20 @@ function isStaleSave(recentSaves, save) {
 
 const maxSaveSources = 20;
 
-// `recentSaves` in a board file holds the highest save number of each source, as a list so
-// that any session name works and the order of use is kept (least recently used first).
-function recordSave(recentSaves, { session, seq }) {
+// `recentSaves` in a board file holds the highest save number of each source and the version
+// that save produced, as a list so that any session name works and the order of use is kept
+// (least recently used first). A repeated or late save keeps the entry it found.
+function recordSave(recentSaves, { session, seq }, rev) {
   const previous = recentSaves.find((entry) => entry.session === session);
   const others = recentSaves.filter((entry) => entry !== previous);
-  return [...others, { session, seq: Math.max(seq, previous?.seq ?? 0) }].slice(-maxSaveSources);
+  const latest = previous && previous.seq >= seq ? previous : { session, seq, rev };
+  return [...others, latest].slice(-maxSaveSources);
+}
+
+// The version that an already received save produced. Only the latest save of a source can
+// be looked up.
+function receivedSaveRev(recentSaves, { session, seq }) {
+  return recentSaves.find((entry) => entry.session === session && entry.seq === seq)?.rev;
 }
 
 function assetIdOf(buf) {
@@ -568,7 +593,7 @@ app.get('/api/boards/:id', async (req, res) => {
   try {
     const raw = await withBoardQueue(id, () => readBoardFile(id));
     res.setHeader('Cache-Control', 'no-store');
-    res.type('application/json').send(raw);
+    res.json(toRecord(JSON.parse(raw)));
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
     sendServerError(res, err, 'Failed to load board');
@@ -591,6 +616,12 @@ async function applyBoardUpdate(id, payload) {
   const recentSaves = existing.recentSaves ?? [];
   const stale = isStaleSave(recentSaves, payload.save);
 
+  // Checked after `stale`: a save that was already received must not be refused because its
+  // own write moved the version. A refused save writes nothing at all.
+  if (!stale && payload.data !== undefined && payload.baseRev !== undefined && payload.baseRev !== contentRevOf(existing)) {
+    return { conflict: toRecord(existing) };
+  }
+
   if (typeof payload.title === 'string') {
     const trimmed = payload.title.trim().slice(0, 80);
     if (trimmed && trimmed !== existing.title) {
@@ -612,10 +643,17 @@ async function applyBoardUpdate(id, payload) {
   const writesData = !stale && payload.data !== undefined;
   if (writesData) {
     updated.data = payload.data;
+    updated.contentRev = contentRevOf(existing) + 1;
     touchedContent = true;
   }
   // A stale save still counts as a use of its source.
-  if (payload.data !== undefined && payload.save) updated.recentSaves = recordSave(recentSaves, payload.save);
+  if (payload.data !== undefined && payload.save) {
+    updated.recentSaves = recordSave(recentSaves, payload.save, updated.contentRev);
+  }
+  // The version this save produced, now or when it was first received.
+  let savedRev;
+  if (writesData) savedRev = updated.contentRev;
+  else if (stale && payload.data !== undefined) savedRev = receivedSaveRev(recentSaves, payload.save);
   if (touchedContent && !payload.preserveTimestamp) {
     updated.updatedAt = Date.now();
     if (writesData) updated.contentUpdatedAt = updated.updatedAt;
@@ -624,7 +662,9 @@ async function applyBoardUpdate(id, payload) {
   await writeJsonAtomic(filePath, updated);
   const meta = toMeta(updated);
   boardsIndex.set(id, meta);
-  return meta;
+  // Sent inside the board's queue, so versions are announced in order.
+  if (writesData) broadcastToBoard(id, { type: 'board-saved', boardId: id, contentRev: updated.contentRev });
+  return { meta, savedRev };
 }
 
 app.put('/api/boards/:id', async (req, res) => {
@@ -635,9 +675,11 @@ app.put('/api/boards/:id', async (req, res) => {
   if (contentType !== 'application/json') return res.status(415).json({ error: 'Content-Type must be application/json' });
   if (hasInvalidData(req.body || {})) return res.status(400).json({ error: 'data must be a non-empty object' });
   if (hasInvalidSave(req.body || {})) return res.status(400).json({ error: 'Invalid save number' });
+  if (hasInvalidBaseRev(req.body || {})) return res.status(400).json({ error: 'Invalid base version' });
   try {
-    const meta = await saveBoardUpdate(id, req.body || {});
-    res.json({ ok: true, board: meta });
+    const { meta, savedRev, conflict } = await saveBoardUpdate(id, req.body || {});
+    if (conflict) return res.status(409).json({ error: 'The board has newer content', board: conflict });
+    res.json({ ok: true, board: meta, savedRev });
   } catch (err) {
     if (err.code === 'ENOENT') return res.status(404).json({ error: 'Board not found' });
     sendServerError(res, err, 'Failed to save board');
@@ -652,9 +694,11 @@ app.post(
     if (!isValidId(id)) return res.status(400).end();
     try {
       const payload = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
-      if (hasInvalidData(payload || {}) || hasInvalidSave(payload || {})) return res.status(400).end();
-      await saveBoardUpdate(id, payload || {});
-      res.status(204).end();
+      if (hasInvalidData(payload || {}) || hasInvalidSave(payload || {}) || hasInvalidBaseRev(payload || {})) {
+        return res.status(400).end();
+      }
+      const { conflict } = await saveBoardUpdate(id, payload || {});
+      res.status(conflict ? 409 : 204).end();
     } catch (err) {
       if (err.code === 'ENOENT') return res.status(404).end();
       logFailure('Failed to save board', err);
@@ -668,8 +712,8 @@ app.post('/api/boards/:id/duplicate', async (req, res) => {
   if (!isValidId(id)) return res.status(400).json({ error: 'Invalid board ID' });
   try {
     const raw = await withBoardQueue(id, () => readBoardFile(id));
-    // The copy has received no saves of its own.
-    const { recentSaves: _, ...source } = JSON.parse(raw);
+    // The copy has received no saves of its own, and its content has no earlier versions.
+    const { recentSaves: _, contentRev: __, ...source } = JSON.parse(raw);
     const now = Date.now();
     const newId = `b_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const copy = {

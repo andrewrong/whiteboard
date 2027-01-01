@@ -76,7 +76,7 @@ test('a board keeps the 20 most recently used sources, whatever their names', as
     recentSaves.map((entry) => entry.session),
     [...names.slice(2), 'constructor', 'newcomer'],
   );
-  assert.deepEqual(recentSaves.at(-2), { session: 'constructor', seq: 2 });
+  assert.deepEqual(recentSaves.at(-2), { session: 'constructor', seq: 2, rev: 1 });
 });
 
 test('a duplicated board does not carry the save records of its source board', async () => {
