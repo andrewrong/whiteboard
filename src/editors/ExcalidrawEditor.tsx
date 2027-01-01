@@ -11,6 +11,7 @@ import { createLibrarySync } from '../librarySync';
 import { claimTabId } from '../tabId';
 import { applyElements, BACKGROUND_ID, createEditTracker, elementsInHand } from '../liveApply';
 import { createPointerIdle } from '../pointerIdle';
+import { applyRemoteScene } from '../remoteScene';
 import type { BoardEdit } from '../boardSave';
 import type { RegisterContent } from '../reconnectSync';
 import { compactScene, createSceneBroadcast, sceneFingerprint, type Scene } from '../sceneBroadcast';
@@ -295,7 +296,7 @@ export default function ExcalidrawEditor({
           ...api.getSceneElementsIncludingDeleted().filter((el: any) => el.isDeleted && !given.has(el.id)),
         ];
         // The view and the selection are not part of the update, so they stay as they are.
-        api.updateScene({ elements: all, appState: background ? { viewBackgroundColor: background } : {} });
+        applyRemoteScene(api, { elements: all, appState: background ? { viewBackgroundColor: background } : {} });
         const visible = all.filter((el: any) => !el.isDeleted);
         if (isTvViewer && visible.length > 0) {
           // Always keep 100% of drawn elements cleanly framed inside 16:9 TV Bro without edge clipping!

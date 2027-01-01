@@ -112,23 +112,26 @@ export async function uploadDataUrlAsset(dataUrl: string): Promise<string | null
 // ================= Excalidraw Shared Library APIs =================
 
 // Throws unless the server's list was really read: an empty list means an empty library.
-export async function fetchExcalidrawLibrary(): Promise<any[]> {
+export async function fetchExcalidrawLibrary(): Promise<{ items: any[]; version: string | null }> {
   const res = await fetch('/api/library', { cache: 'no-store' });
   if (!res.ok) throw new Error(`Failed to load library (HTTP ${res.status})`);
   const json: unknown = await res.json();
   if (typeof json !== 'object' || json === null || !('libraryItems' in json) || !Array.isArray(json.libraryItems)) {
     throw new Error('Failed to load library (unexpected response)');
   }
-  return json.libraryItems;
+  return { items: json.libraryItems, version: res.headers.get('X-Library-Version') };
 }
 
-export async function saveExcalidrawLibrary(libraryItems: readonly any[]): Promise<void> {
-  const res = await fetch('/api/library', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ libraryItems }),
-  });
-  if (!res.ok) throw new Error(`Failed to save library (HTTP ${res.status})`);
+/**
+ * Saves the whole list, which is based on `baseVersion` of the server's, and resolves to the
+ * new version. The server refuses with status 409 when its list is at another version.
+ */
+export async function saveExcalidrawLibrary(libraryItems: readonly any[], baseVersion: string | null): Promise<string | null> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (baseVersion !== null) headers['X-Library-Base-Version'] = baseVersion;
+  const res = await fetch('/api/library', { method: 'PUT', headers, body: JSON.stringify({ libraryItems }) });
+  if (!res.ok) throw Object.assign(new Error(`Failed to save library (HTTP ${res.status})`), { status: res.status });
+  return res.headers.get('X-Library-Version');
 }
 
 export async function importExcalidrawLibraryUrl(url: string): Promise<{

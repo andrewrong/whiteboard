@@ -75,6 +75,9 @@ test('a complete list from an import is merged, not put in place of the editor l
   world.readError = down;
   await sync.refresh();
   edit([mine]);
+  // The server has the list it answered with, and can be read again.
+  world.readError = null;
+  world.server = [a, b];
   await sync.replace([a, b]);
   await settle();
 

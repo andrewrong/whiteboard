@@ -14,7 +14,7 @@ export function setup(t, { server = [], echo = 'during', storage, tabId = 'tab-a
       world.reads += 1;
       await world.hold;
       if (world.readError) throw world.readError;
-      return world.server;
+      return { items: world.server, version: 'v1' };
     },
     saveItems: async (items) => {
       await world.holdSave;
@@ -23,6 +23,7 @@ export function setup(t, { server = [], echo = 'during', storage, tabId = 'tab-a
       world.server = items;
       // The server has the list; only its answer is still on the way.
       await world.holdResponse;
+      return 'v1';
     },
     applyItems: async (update) => {
       world.editor = update(world.editor);

@@ -11,7 +11,7 @@ const item = { id: 'item-1', status: 'published', elements: [{ id: 'el-1', type:
 
 test('reading the library returns the saved items', async (t) => {
   answer(t, jsonResponse({ libraryItems: [item] }));
-  assert.deepEqual(await fetchExcalidrawLibrary(), [item]);
+  assert.deepEqual((await fetchExcalidrawLibrary()).items, [item]);
 });
 
 const badReads = {
