@@ -28,8 +28,17 @@ after(async () => {
   await rm(dataDir, { recursive: true, force: true, maxRetries: 5 });
 });
 
+// Requests that have no answer yet.
+let underWay = 0;
+
 // api.ts asks for relative addresses, as in the browser.
-globalThis.fetch = (url, { method = 'GET', headers = {}, body } = {}) =>
+globalThis.fetch = (url, options) => {
+  underWay += 1;
+  return answer(url, options).finally(() => {
+    underWay -= 1;
+  });
+};
+const answer = (url, { method = 'GET', headers = {}, body } = {}) =>
   new Promise((resolve, reject) => {
     const request = http.request(
       { method, path: url, headers: { ...headers, connection: 'close' }, createConnection: () => connect(server) },
@@ -58,18 +67,21 @@ export const ids = (data) =>
     .map((element) => element.id)
     .sort();
 
-/** Waits for what travels over the connections. */
+/** Waits for what travels over the connections; a request under way is not given up on. */
 export async function until(condition, what = 'the condition') {
-  for (let turn = 0; turn < 2000; turn++) {
+  for (let turn = 0; turn < 2000; turn = underWay > 0 ? 0 : turn + 1) {
     if (await condition()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }
   throw new Error(`Timed out waiting for ${what}`);
 }
 
-/** Lets everything under way finish. */
+/**
+ * Lets everything under way finish: until no request has waited for its answer for a while,
+ * however long the server's disk takes.
+ */
 export async function quiet() {
-  for (let turn = 0; turn < 200; turn++) await new Promise((resolve) => setImmediate(resolve));
+  for (let calm = 0; calm < 200; calm = underWay > 0 ? 0 : calm + 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 export async function createBoard(...elements) {
